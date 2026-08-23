@@ -33,7 +33,11 @@ use seaography::{
 type CapturedRow = Arc<dyn Any + Send + Sync>;
 type CaptureFn = Arc<dyn Fn(&dyn Any) -> Option<CapturedRow> + Send + Sync>;
 type HandlerFn = Arc<
-    dyn Fn(OperationType, Option<CapturedRow>) -> Pin<Box<dyn Future<Output = ()> + Send>>
+    dyn for<'a> Fn(
+            &ResolverContext<'a>,
+            OperationType,
+            Option<CapturedRow>,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
 >;
@@ -95,10 +99,37 @@ impl Signals {
                     .cloned()
                     .map(|row| Arc::new(row) as CapturedRow)
             }),
-            handler: Arc::new(move |action, row| {
+            handler: Arc::new(move |_ctx, action, row| {
                 let row = row.and_then(|row| row.downcast_ref::<A>().cloned());
                 let handler = handler.clone();
                 Box::pin(async move { handler(action, row).await })
+            }),
+        });
+        self
+    }
+
+    /// Subscribe with access to request schema data. The callback must clone
+    /// anything it needs from `ctx` before returning its owned future.
+    pub fn on_with_context<A, F, Fut>(mut self, entity: &str, handler: F) -> Self
+    where
+        A: Clone + Send + Sync + 'static,
+        F: for<'a> Fn(&ResolverContext<'a>, OperationType, Option<A>) -> Fut
+            + Send
+            + Sync
+            + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.subscriptions.push(Subscription {
+            entity: entity.to_owned(),
+            capture: Arc::new(|row: &dyn Any| {
+                row.downcast_ref::<A>()
+                    .cloned()
+                    .map(|row| Arc::new(row) as CapturedRow)
+            }),
+            handler: Arc::new(move |ctx, action, row| {
+                let row = row.and_then(|row| row.downcast_ref::<A>().cloned());
+                Box::pin(handler(ctx, action, row))
             }),
         });
         self
@@ -132,10 +163,10 @@ impl LifecycleHooksInterface for Signals {
             .unwrap_or_default();
         for subscription in self.subscriptions.iter().filter(|s| s.entity == entity) {
             if rows.is_empty() {
-                (subscription.handler)(action, None).await;
+                (subscription.handler)(ctx, action, None).await;
             } else {
                 for row in &rows {
-                    (subscription.handler)(action, Some(row.clone())).await;
+                    (subscription.handler)(ctx, action, Some(row.clone())).await;
                 }
             }
         }

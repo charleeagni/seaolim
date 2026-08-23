@@ -26,6 +26,7 @@ pub mod generated_mutations;
 pub mod hooked_create_one_mutation;
 pub mod hooked_delete_mutation;
 pub mod hooked_update_mutation;
+pub mod restricted_model_mutation;
 pub mod signals;
 pub mod write_set_hooks;
 
@@ -34,5 +35,9 @@ pub use generated_mutations::{register_generated_mutations, GeneratedMutations};
 pub use hooked_create_one_mutation::register_hooked_create_one;
 pub use hooked_delete_mutation::register_hooked_delete;
 pub use hooked_update_mutation::register_hooked_update;
+pub use restricted_model_mutation::{
+    mutation_error, register_restricted_model_mutation, string_argument, ModelWrite,
+    PreparedModelWrite, RestrictedModelMutation, RestrictedMutationField, WritePermit,
+};
 pub use signals::{SignalBuffer, Signals};
 pub use write_set_hooks::{ComposedWriteSetHooks, WriteSetHook, WriteSetRow};
