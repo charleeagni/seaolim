@@ -1,7 +1,8 @@
 //! A layer over stock Seaography that closes the write-path gaps agents
 //! fall into: hook composition that silently drops the save hook,
 //! all-or-nothing mutation bundles, hook-free update/delete, unscoped
-//! creates, and row-less post-save events. Each gap becomes one call here.
+//! creates, row-less post-save events, and row hooks that cannot inspect a
+//! complete mutation write set. Each gap becomes one call here.
 //!
 //! - [`ComposedHooks`] composes hook sets and forwards all five lifecycle
 //!   methods. Upstream's `MultiLifecycleHooks` forwards four.
@@ -12,6 +13,8 @@
 //!   `before_active_model_save` per row and enforce `entity_filter` on
 //!   create.
 //! - [`Signals`] delivers post-commit events carrying the affected row.
+//! - [`WriteSetHook`] inspects or amends all rows in one mutation before
+//!   persistence. [`ComposedWriteSetHooks`] composes those rules.
 //!
 //! The README explains each trap with before/after code. The tests double
 //! as usage examples. `docs/seaography-drf-parity.md` records what stock
@@ -24,6 +27,7 @@ pub mod hooked_create_one_mutation;
 pub mod hooked_delete_mutation;
 pub mod hooked_update_mutation;
 pub mod signals;
+pub mod write_set_hooks;
 
 pub use composed_hooks::ComposedHooks;
 pub use generated_mutations::{register_generated_mutations, GeneratedMutations};
@@ -31,3 +35,4 @@ pub use hooked_create_one_mutation::register_hooked_create_one;
 pub use hooked_delete_mutation::register_hooked_delete;
 pub use hooked_update_mutation::register_hooked_update;
 pub use signals::{SignalBuffer, Signals};
+pub use write_set_hooks::{ComposedWriteSetHooks, WriteSetHook, WriteSetRow};

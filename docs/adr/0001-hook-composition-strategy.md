@@ -47,6 +47,22 @@ events carrying the affected row on every path served by a hooked builder.
 inserted row through the filter inside the transaction and rolling back
 when it is out of scope.
 
+## Amendment: complete write sets
+
+The row save hook cannot express sibling uniqueness, revision checks over
+every matched row, or reorder validation. seaolim therefore owns
+`WriteSetHook`, which the three hooked builders call once inside their open
+transaction after all row save hooks allow the mutation and before any
+persistence. `WriteSetRow` pairs old models with proposed ActiveModels for
+update and delete. Create rows carry the proposed ActiveModel.
+
+`ComposedWriteSetHooks` follows the same explicit composition rule as
+`ComposedHooks`: hooks run in registration order, amendments flow to later
+hooks, and the first `Block` stops dispatch. The trait's only method has no
+default implementation. Applications attach the composer as async-GraphQL
+schema data. This keeps all three `register_hooked_*` signatures unchanged
+and avoids modifying Seaography's non-exhaustive `BuilderContext`.
+
 ## Consequences
 
 - Stock crates.io dependency today; no fork maintenance tax. The remaining
@@ -58,3 +74,6 @@ when it is out of scope.
   project's scale; revisit if a bulk write path is ever needed.
 - Field-pathed validation errors are out of scope; entity-level rejection
   with clear messages is the accepted ergonomics for now.
+- Write-set hooks are available only on mutations served by seaolim's three
+  hooked builders. The generated create-batch mutation remains upstream and
+  has no set-level hook.

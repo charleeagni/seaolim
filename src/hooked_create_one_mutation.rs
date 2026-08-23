@@ -5,6 +5,8 @@
 //! Differences from upstream `EntityCreateOneMutationBuilder` (rc.9):
 //!
 //! - The insert runs inside a transaction.
+//! - After the per-row save hook, seaolim invokes its set-level hook with
+//!   the complete one-row write set. Upstream has no equivalent hook.
 //! - After the insert, the new row is re-selected through the
 //!   `entity_filter(Create)` condition — row-level security's `WITH CHECK`
 //!   shape. If the condition does not match the inserted row, the
@@ -23,6 +25,8 @@ use seaography::{
     EntityCreateOneMutationBuilder, EntityInputBuilder, EntityObjectBuilder, GuardAction,
     OperationType, UserContext,
 };
+
+use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
 
 pub struct HookedCreateOneMutationBuilder {
     pub context: &'static BuilderContext,
@@ -91,6 +95,21 @@ impl HookedCreateOneMutationBuilder {
                         &mut active_model,
                     ) {
                         return Err(guard_error(reason, "Blocked by before_active_model_save."));
+                    }
+
+                    let mut write_set = [WriteSetRow::Create {
+                        active_model: &mut active_model,
+                    }];
+                    if let GuardAction::Block(reason) = run_write_set_hooks(
+                        &ctx,
+                        &object_name,
+                        OperationType::Create,
+                        &transaction,
+                        &mut write_set,
+                    )
+                    .await
+                    {
+                        return Err(guard_error(reason, "Write-set hook blocked the create."));
                     }
 
                     let result = active_model.insert(&transaction).await?;

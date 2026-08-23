@@ -20,9 +20,19 @@ from the code, fix one of them.
 - **Save hook** — `before_active_model_save`: inspect, mutate, or block a
   row before Seaography persists it. Upstream sends it only on create; the
   hooked builders below extend it to update and delete.
+- **Write set** — every row one mutation will create, update, or delete.
+  Update and delete members pair the fetched old row with the mutable
+  ActiveModel used for persistence.
+- **Write-set hook** — one implementation of seaolim's `WriteSetHook`
+  carrying a cross-row rule. It runs once over the complete write set,
+  inside the open transaction, after save hooks and before persistence.
+  `ComposedWriteSetHooks` is its application-owned composer; hooks run in
+  registration order and the first `Block` wins. Upstream has no set-level
+  equivalent.
 - **Hooked builder** — seaolim's SDL-identical replacement for a generated
-  update/delete mutation that adds the per-row save hook call upstream
-  lacks. Drift against upstream is pinned by an SDL-parity test.
+  create-one, update, or delete mutation. It adds the per-row and set-level
+  hook calls that upstream lacks, plus create scoping. Drift against
+  upstream is pinned by an SDL-parity test.
 - **Signal** — a post-commit event delivered by the `Signals` hook set via
   a per-request `SignalBuffer`. Carries the affected row wherever the save
   hook ran: create always; update and delete when the hooked builders serve

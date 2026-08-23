@@ -12,6 +12,8 @@
 //! signals fire with `row: None` there. Served by this crate's hooked
 //! builders, the save hook runs per row on update and delete too, and
 //! signals carry the row on all three paths (`tests/signals.rs`).
+//! A later [`crate::WriteSetHook`] amendment is not reflected in this
+//! payload because signals capture at the earlier per-row save-hook point.
 //!
 //! Callers must attach a fresh `SignalBuffer` to each request —
 //! `Request::new(query).data(SignalBuffer::default())` — so concurrent

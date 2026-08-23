@@ -85,14 +85,61 @@ Signals::default().on("Notes", |action, row: Option<notes::ActiveModel>| async m
 ```
 
 Handlers are typed per entity. The row travels through a per-request `SignalBuffer`, so concurrent requests never see each other's writes. Attach one with `Request::new(query).data(SignalBuffer::default())`.
+Signals capture at the per-row save-hook point, so a later write-set-hook
+amendment is persisted but is not reflected in the signal payload.
+
+### 6. A row hook cannot enforce a rule over siblings
+
+`before_active_model_save` sees one folded ActiveModel. It cannot compare
+all rows matched by an update, inspect each old revision beside its proposed
+replacement, or reject a reorder as one unit. Applications otherwise replace
+the whole generated mutation to enforce those rules.
+
+seaolim's hooked builders call a `WriteSetHook` once after every row save hook
+allows the mutation and before any persistence. The hook receives the open
+transaction and the complete write set. Update and delete rows include both
+the fetched model and mutable ActiveModel; create rows include the mutable
+ActiveModel.
+
+```rust
+struct LeaseRules;
+
+#[sea_orm::prelude::async_trait::async_trait]
+impl WriteSetHook for LeaseRules {
+    async fn before_write_set(
+        &self,
+        ctx: &ResolverContext,
+        entity: &str,
+        action: OperationType,
+        transaction: &DatabaseTransaction,
+        rows: &mut [WriteSetRow<'_>],
+    ) -> GuardAction {
+        // Query current siblings through `transaction`, then inspect or
+        // amend every proposed ActiveModel in `rows`.
+        GuardAction::Allow
+    }
+}
+
+let schema = builder
+    .schema_builder()
+    .data(database)
+    .data(ComposedWriteSetHooks::default().add(LeaseRules))
+    .finish()?;
+```
+
+The existing `register_hooked_create_one`, `register_hooked_update`, and
+`register_hooked_delete` signatures do not change. A `Block` returns a
+GraphQL error and rolls back the transaction. Composed hooks run in
+registration order, carry amendments forward, and stop at the first block.
 
 ## Why this makes agent code smaller and safer
 
-An agent extending a project on base Seaography has to know five undocumented facts to avoid shipping a bug, and the failure mode for four of them is silence. An agent extending a project on seaolim follows three rules that fit in a CLAUDE.md:
+An agent extending a project on base Seaography has to know six undocumented facts to avoid shipping a bug, and the failure mode for most of them is silence. An agent extending a project on seaolim follows four rules that fit in a CLAUDE.md:
 
 1. Compose hooks with `ComposedHooks`. Never use `MultiLifecycleHooks`.
 2. Register entities with `mutation: false`, then publish writes through the registrars. Pick generated or hooked per operation.
 3. Write invariants live in hook sets, one rule per set. A custom mutation needs a recorded reason.
+4. Cross-row invariants live in `WriteSetHook` implementations registered through one `ComposedWriteSetHooks` schema-data value.
 
 Every rule violation is either impossible (the SDL parity test fails) or reviewable in one line of diff. Custom CRUD collapses to registrar calls plus hook sets that say only what the rule is.
 

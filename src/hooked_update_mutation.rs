@@ -10,6 +10,9 @@
 //! - `before_active_model_save` is invoked per row with
 //!   `OperationType::Update` — the call upstream never makes. A `Block`
 //!   aborts the transaction.
+//! - After all per-row hooks allow the mutation, seaolim invokes its
+//!   set-level hook once with every old row and proposed ActiveModel.
+//!   Upstream has no equivalent hook.
 //! - SeaORM's `ActiveModelBehavior::before_save`/`after_save` run per row
 //!   as a consequence of using `ActiveModel::update`.
 //!
@@ -26,6 +29,8 @@ use seaography::{
     DatabaseContext, EntityInputBuilder, EntityObjectBuilder, EntityUpdateMutationBuilder,
     FilterInputBuilder, GuardAction, OperationType, UserContext,
 };
+
+use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
 
 pub struct HookedUpdateMutationBuilder {
     pub context: &'static BuilderContext,
@@ -104,9 +109,9 @@ impl HookedUpdateMutationBuilder {
                         .all(&transaction)
                         .await?;
 
-                    let mut updated = Vec::with_capacity(models.len());
+                    let mut writes = Vec::with_capacity(models.len());
                     for model in models {
-                        let mut row: A = model.into_active_model();
+                        let mut row: A = model.clone().into_active_model();
                         for column in T::Column::iter() {
                             if let ActiveValue::Set(value) = patch.get(column) {
                                 row.set(column, value);
@@ -120,6 +125,31 @@ impl HookedUpdateMutationBuilder {
                         ) {
                             return Err(guard_error(reason, "Save hook blocked the update."));
                         }
+                        writes.push((model, row));
+                    }
+
+                    let mut write_set: Vec<_> = writes
+                        .iter_mut()
+                        .map(|(old_model, active_model)| WriteSetRow::Update {
+                            old_model,
+                            active_model,
+                        })
+                        .collect();
+                    if let GuardAction::Block(reason) = run_write_set_hooks(
+                        &ctx,
+                        &object_name,
+                        OperationType::Update,
+                        &transaction,
+                        &mut write_set,
+                    )
+                    .await
+                    {
+                        return Err(guard_error(reason, "Write-set hook blocked the update."));
+                    }
+                    drop(write_set);
+
+                    let mut updated = Vec::with_capacity(writes.len());
+                    for (_, row) in writes {
                         updated.push(row.update(&transaction).await?);
                     }
 

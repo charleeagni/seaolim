@@ -19,6 +19,25 @@ pub mod probes {
     impl ActiveModelBehavior for ActiveModel {}
 }
 
+#[allow(dead_code)]
+pub mod write_rows {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "write_rows")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub parent_id: i64,
+        pub active: bool,
+        pub revision: i32,
+        pub stamp: Option<String>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
 pub async fn database_with_probes() -> DatabaseConnection {
     let database = Database::connect("sqlite::memory:")
         .await
@@ -29,6 +48,20 @@ pub async fn database_with_probes() -> DatabaseConnection {
         .execute(&create)
         .await
         .expect("create probes table");
+    database
+}
+
+#[allow(dead_code)]
+pub async fn database_with_write_rows() -> DatabaseConnection {
+    let database = Database::connect("sqlite::memory:")
+        .await
+        .expect("open in-memory test database");
+    let create =
+        Schema::new(database.get_database_backend()).create_table_from_entity(write_rows::Entity);
+    database
+        .execute(&create)
+        .await
+        .expect("create write rows table");
     database
 }
 
