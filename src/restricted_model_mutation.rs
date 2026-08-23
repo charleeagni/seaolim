@@ -7,8 +7,9 @@
 //! this module owns the resolver, transaction, persistence, and watch timing.
 
 use sea_orm::{
-    entity::prelude::async_trait, ActiveModelTrait, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, IntoActiveModel, TransactionTrait,
+    entity::prelude::async_trait, ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection,
+    DatabaseTransaction, EntityTrait, IntoActiveModel, Iterable, ModelTrait, PrimaryKeyToColumn,
+    QueryFilter, TransactionTrait,
 };
 use seaography::{
     async_graphql::{
@@ -76,6 +77,7 @@ pub struct RestrictedMutationField {
     pub nullable: bool,
     pub arguments: Vec<InputValue>,
     pub hook_owns_authorization: bool,
+    pub returns_boolean: bool,
 }
 
 impl RestrictedMutationField {
@@ -86,6 +88,7 @@ impl RestrictedMutationField {
             nullable: false,
             arguments: Vec::new(),
             hook_owns_authorization: false,
+            returns_boolean: false,
         }
     }
 
@@ -105,6 +108,14 @@ impl RestrictedMutationField {
         self.hook_owns_authorization = true;
         self
     }
+
+    /// Return whether the prepared model write affected a row instead of
+    /// returning the row itself. This preserves existing success-flag delete
+    /// contracts without moving persistence back into an authored resolver.
+    pub fn returns_boolean(mut self) -> Self {
+        self.returns_boolean = true;
+        self
+    }
 }
 
 /// Register one restricted model mutation without an application-authored
@@ -121,13 +132,16 @@ pub fn register_restricted_model_mutation<T, A, H>(
 {
     let context = builder.context;
     let object_name = EntityObjectBuilder { context }.type_name::<T>();
-    let output_type = if declaration.nullable {
+    let output_type = if declaration.returns_boolean {
+        TypeRef::named_nn(TypeRef::BOOLEAN)
+    } else if declaration.nullable {
         TypeRef::named(&object_name)
     } else {
         TypeRef::named_nn(&object_name)
     };
     let action = declaration.action;
     let hook_owns_authorization = declaration.hook_owns_authorization;
+    let returns_boolean = declaration.returns_boolean;
     let hook = std::sync::Arc::new(hook);
     let hooks = &context.hooks;
     let mut field = Field::new(declaration.name, output_type, move |ctx| {
@@ -150,7 +164,10 @@ pub fn register_restricted_model_mutation<T, A, H>(
                 ModelWrite::Noop => None,
                 ModelWrite::Insert(mut active_model) => {
                     run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
-                    Some(active_model.insert(&transaction).await?)
+                    let model = active_model.insert(&transaction).await?;
+                    enforce_create_filter::<T>(hooks, &ctx, &object_name, &transaction, &model)
+                        .await?;
+                    Some(model)
                 }
                 ModelWrite::Update(mut active_model) => {
                     run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
@@ -172,13 +189,48 @@ pub fn register_restricted_model_mutation<T, A, H>(
             }
             permit.committed();
 
-            Ok(result.map(FieldValue::owned_any))
+            if returns_boolean {
+                Ok(Some(FieldValue::value(result.is_some())))
+            } else {
+                Ok(result.map(FieldValue::owned_any))
+            }
         })
     });
     for argument in declaration.arguments {
         field = field.argument(argument);
     }
     builder.mutations.push(field);
+}
+
+async fn enforce_create_filter<T: EntityTrait>(
+    hooks: &seaography::LifecycleHooks,
+    ctx: &ResolverContext<'_>,
+    entity: &str,
+    transaction: &DatabaseTransaction,
+    model: &T::Model,
+) -> Result<()> {
+    let Some(filter) = hooks.entity_filter(ctx, entity, OperationType::Create) else {
+        return Ok(());
+    };
+    let mut primary_key = Condition::all();
+    for key in <T::PrimaryKey as Iterable>::iter() {
+        let column = key.into_column();
+        primary_key = primary_key.add(column.eq(model.get(column)));
+    }
+    let in_scope = T::find()
+        .filter(primary_key)
+        .filter(filter)
+        .one(transaction)
+        .await?
+        .is_some();
+    if in_scope {
+        Ok(())
+    } else {
+        Err(guard_error(
+            Some("created row is outside the caller's scope".to_owned()),
+            "Entity filter rejected the create.",
+        ))
+    }
 }
 
 fn run_save_hook<A: 'static>(

@@ -71,6 +71,11 @@ The cost is real: N statements for N matched rows instead of one. At the scale t
 
 seaolim's hooked create-one inserts inside a transaction, then re-selects the new row through the `entity_filter(Create)` condition. Row invisible to the caller means rollback and an error. Same shape as row-level security's `WITH CHECK`.
 
+Restricted model mutations apply the same check whenever their prepared write
+is an insert, including natural-key upserts. Their field declaration can also
+project the affected-row result to `Boolean!`, which keeps existing flat delete
+contracts while seaolim still owns persistence and hook timing.
+
 ### 5. Post-save events arrive without the row
 
 `entity_watch` fires after a mutation with an entity name and an action. No row. Callers otherwise have to re-read the table after every write to recover the affected row.
