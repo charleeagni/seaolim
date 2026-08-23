@@ -1,8 +1,10 @@
-# seaolim
+# Seaolim
 
-A small library on top of [Seaography](https://github.com/SeaQL/seaography). It depends on the stock crates.io release (`2.0.0-rc.9`, pinned), calls only public APIs, and adds no schema shapes of its own. A test asserts the generated SDL is byte-identical with and without it.
+A small library on top of [Seaography](https://github.com/SeaQL/seaography) built for agents.
 
-The reason it exists: most code in the projects that use it is written by coding agents, and base Seaography has traps that agents fall into without noticing. Each trap produces either a silent bug or a few hundred lines of hand-written CRUD that never needed to exist. seaolim turns those gaps into small registration calls, so the agent has less plumbing to reinvent and fewer chances to get it subtly wrong.
+Most code in the projects that use it is written by coding agents, and base Seaography has traps that agents fall into without noticing. Each trap produces either a silent bug or a few hundred lines of hand-written CRUD that never needed to exist. seaolim turns those gaps into small registration calls, so the agent has less plumbing to reinvent and fewer chances to get it subtly wrong.
+
+It depends on the stock crates.io release (`2.0.0-rc.9`, pinned), calls only public APIs, and adds no schema shapes of its own. A test asserts the generated SDL is byte-identical with and without it.
 
 ## The traps, and what changes
 
