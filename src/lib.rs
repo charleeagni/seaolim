@@ -15,6 +15,10 @@
 //! - [`Signals`] delivers post-commit events carrying the affected row.
 //! - [`WriteSetHook`] inspects or amends all rows in one mutation before
 //!   persistence. [`ComposedWriteSetHooks`] composes those rules.
+//! - [`register_restricted_model_mutation`] and
+//!   [`register_restricted_model_set_mutation`] keep an existing flattened
+//!   field while handing its resolver, transaction, hooks, and persistence
+//!   to the library — one row and a complete row set respectively.
 //!
 //! The README explains each trap with before/after code. The tests double
 //! as usage examples. `docs/seaography-drf-parity.md` records what stock
@@ -27,6 +31,7 @@ pub mod hooked_create_one_mutation;
 pub mod hooked_delete_mutation;
 pub mod hooked_update_mutation;
 pub mod restricted_model_mutation;
+pub mod restricted_model_set_mutation;
 pub mod signals;
 pub mod write_set_hooks;
 
@@ -38,6 +43,10 @@ pub use hooked_update_mutation::register_hooked_update;
 pub use restricted_model_mutation::{
     mutation_error, register_restricted_model_mutation, string_argument, ModelWrite,
     PreparedModelWrite, RestrictedModelMutation, RestrictedMutationField, WritePermit,
+};
+pub use restricted_model_set_mutation::{
+    register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
+    RestrictedModelSetMutation,
 };
 pub use signals::{SignalBuffer, Signals};
 pub use write_set_hooks::{ComposedWriteSetHooks, WriteSetHook, WriteSetRow};

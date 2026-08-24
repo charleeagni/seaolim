@@ -138,6 +138,46 @@ GraphQL error and rolls back the transaction. Composed hooks run in
 registration order for their entity, carry amendments forward, and stop at
 the first block.
 
+### 7. A flattened field that writes a set has nowhere to go
+
+`register_restricted_model_mutation` keeps an existing flat field while the
+library owns its resolver, but it writes one row. A transactional reorder or
+a delete that reassigns its referents writes several rows at once, so the
+only remaining option is a hand-written resolver — and a hand-written
+resolver runs no hooks.
+
+`register_restricted_model_set_mutation` is its set-shaped sibling. The
+domain rule selects and locks the rows; the library runs the per-row save
+hooks, the entity-scoped `WriteSetHook` over the complete set, persistence,
+the entity watch, and returns the rows as a non-null list.
+
+```rust
+#[sea_orm::prelude::async_trait::async_trait]
+impl RestrictedModelSetMutation<notes::Entity, notes::ActiveModel> for ReorderNotes {
+    async fn prepare(
+        &self,
+        ctx: &ResolverContext<'_>,
+        transaction: &DatabaseTransaction,
+    ) -> Result<PreparedModelSet<notes::ActiveModel, notes::Model>> {
+        // Lock, read the rows this field writes, return them in write order.
+        // The cross-row rule stays in a WriteSetHook.
+    }
+}
+
+register_restricted_model_set_mutation::<notes::Entity, notes::ActiveModel, _>(
+    &mut builder,
+    RestrictedMutationField::new("reorder_notes", OperationType::Update)
+        .argument(string_argument("parent_id"))
+        .argument(InputValue::new("ordered_ids", TypeRef::named_nn_list_nn(TypeRef::STRING))),
+    ReorderNotes,
+);
+```
+
+`prepare` answers "which rows, in what order". Everything that reads or
+amends siblings belongs in the write-set hook, so an application still finds
+one rule per entity in one composed place. `tests/restricted_model_set_mutations.rs`
+is the worked example.
+
 ## Why this makes agent code smaller and safer
 
 An agent extending a project on base Seaography has to know six undocumented facts to avoid shipping a bug, and the failure mode for most of them is silence. An agent extending a project on seaolim follows four rules that fit in a CLAUDE.md:

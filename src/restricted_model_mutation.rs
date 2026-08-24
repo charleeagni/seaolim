@@ -202,7 +202,7 @@ pub fn register_restricted_model_mutation<T, A, H>(
     builder.mutations.push(field);
 }
 
-async fn enforce_create_filter<T: EntityTrait>(
+pub(crate) async fn enforce_create_filter<T: EntityTrait>(
     hooks: &seaography::LifecycleHooks,
     ctx: &ResolverContext<'_>,
     entity: &str,
@@ -233,7 +233,7 @@ async fn enforce_create_filter<T: EntityTrait>(
     }
 }
 
-fn run_save_hook<A: 'static>(
+pub(crate) fn run_save_hook<A: 'static>(
     hooks: &seaography::LifecycleHooks,
     ctx: &ResolverContext<'_>,
     entity: &str,

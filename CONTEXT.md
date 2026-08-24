@@ -29,6 +29,11 @@ from the code, fix one of them.
   `ComposedWriteSetHooks` is its application-owned composer; hooks run in
   registration order and the first `Block` wins. Upstream has no set-level
   equivalent.
+- **Restricted mutation** — an existing flattened field whose resolver,
+  transaction, hooks, and persistence the library owns. One row through
+  `register_restricted_model_mutation`; a complete set through
+  `register_restricted_model_set_mutation`, whose `prepare` selects and
+  orders the rows and whose cross-row rule stays in a write-set hook.
 - **Hooked builder** — seaolim's SDL-identical replacement for a generated
   create-one, update, or delete mutation. It adds the per-row and set-level
   hook calls that upstream lacks, plus create scoping. Drift against
