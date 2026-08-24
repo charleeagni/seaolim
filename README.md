@@ -90,8 +90,8 @@ Signals::default().on("Notes", |action, row: Option<notes::ActiveModel>| async m
 ```
 
 Handlers are typed per entity. The row travels through a per-request `SignalBuffer`, so concurrent requests never see each other's writes. Attach one with `Request::new(query).data(SignalBuffer::default())`.
-Signals capture at the per-row save-hook point, so a later write-set-hook
-amendment is persisted but is not reflected in the signal payload.
+Hooked builders refresh the captured row after write-set hooks run, so signal
+payloads include set-level amendments.
 
 ### 6. A row hook cannot enforce a rule over siblings
 
@@ -128,14 +128,15 @@ impl WriteSetHook for LeaseRules {
 let schema = builder
     .schema_builder()
     .data(database)
-    .data(ComposedWriteSetHooks::default().add(LeaseRules))
+    .data(ComposedWriteSetHooks::default().add_for::<notes::Entity>(LeaseRules))
     .finish()?;
 ```
 
 The existing `register_hooked_create_one`, `register_hooked_update`, and
 `register_hooked_delete` signatures do not change. A `Block` returns a
 GraphQL error and rolls back the transaction. Composed hooks run in
-registration order, carry amendments forward, and stop at the first block.
+registration order for their entity, carry amendments forward, and stop at
+the first block.
 
 ## Why this makes agent code smaller and safer
 
@@ -144,7 +145,7 @@ An agent extending a project on base Seaography has to know six undocumented fac
 1. Compose hooks with `ComposedHooks`. Never use `MultiLifecycleHooks`.
 2. Register entities with `mutation: false`, then publish writes through the registrars. Pick generated or hooked per operation.
 3. Write invariants live in hook sets, one rule per set. A custom mutation needs a recorded reason.
-4. Cross-row invariants live in `WriteSetHook` implementations registered through one `ComposedWriteSetHooks` schema-data value.
+4. Cross-row invariants live in `WriteSetHook` implementations registered for one entity through one `ComposedWriteSetHooks` schema-data value.
 
 Every rule violation is either impossible (the SDL parity test fails) or reviewable in one line of diff. Custom CRUD collapses to registrar calls plus hook sets that say only what the rule is.
 

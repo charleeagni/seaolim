@@ -7,12 +7,15 @@ mod common;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use common::probes;
-use sea_orm::ActiveValue;
-use seaography::{async_graphql::Request, Builder, BuilderContext, LifecycleHooks, OperationType};
+use sea_orm::{ActiveValue, DatabaseTransaction, Set};
+use seaography::{
+    async_graphql::{dynamic::ResolverContext, Request},
+    Builder, BuilderContext, GuardAction, LifecycleHooks, OperationType,
+};
 
 use seaolim::{
     register_hooked_create_one, register_hooked_delete, register_hooked_update, ComposedHooks,
-    SignalBuffer, Signals,
+    ComposedWriteSetHooks, SignalBuffer, Signals, WriteSetHook, WriteSetRow,
 };
 
 type SeenEvents = Arc<Mutex<Vec<(OperationType, Option<String>)>>>;
@@ -38,6 +41,32 @@ static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(|| {
     context
 });
 
+struct AmendSignalPayload;
+
+#[sea_orm::prelude::async_trait::async_trait]
+impl WriteSetHook for AmendSignalPayload {
+    async fn before_write_set(
+        &self,
+        _ctx: &ResolverContext,
+        _entity: &str,
+        action: OperationType,
+        _transaction: &DatabaseTransaction,
+        rows: &mut [WriteSetRow<'_>],
+    ) -> GuardAction {
+        if action == OperationType::Update {
+            for row in rows {
+                if let Some(active) = row.active_model_mut::<probes::ActiveModel>() {
+                    if matches!(&active.value, ActiveValue::Set(value) if value == "before-set-hook")
+                    {
+                        active.value = Set("after-set-hook".to_owned());
+                    }
+                }
+            }
+        }
+        GuardAction::Allow
+    }
+}
+
 fn request(query: &str) -> Request {
     Request::new(query).data(SignalBuffer::default())
 }
@@ -53,12 +82,14 @@ async fn signals_carry_the_row_on_create_update_and_delete() {
     let schema = builder
         .schema_builder()
         .data(database)
+        .data(ComposedWriteSetHooks::default().add_for::<probes::Entity>(AmendSignalPayload))
         .finish()
         .expect("build signals schema");
 
     for mutation in [
         r#"mutation { probesCreateOne(data: { value: "hello" }) { id } }"#,
         r#"mutation { probesUpdate(data: { value: "renamed" }, filter: { id: { eq: 1 } }) { id } }"#,
+        r#"mutation { probesUpdate(data: { value: "before-set-hook" }, filter: { id: { eq: 1 } }) { id } }"#,
         r#"mutation { probesDelete(filter: { id: { eq: 1 } }) }"#,
     ] {
         let response = schema.execute(request(mutation)).await;
@@ -71,7 +102,8 @@ async fn signals_carry_the_row_on_create_update_and_delete() {
         vec![
             (OperationType::Create, Some("hello".to_owned())),
             (OperationType::Update, Some("renamed".to_owned())),
-            (OperationType::Delete, Some("renamed".to_owned())),
+            (OperationType::Update, Some("after-set-hook".to_owned())),
+            (OperationType::Delete, Some("after-set-hook".to_owned())),
         ]
     );
 }

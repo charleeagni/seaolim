@@ -7,8 +7,8 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use common::write_rows;
-use sea_orm::{ActiveValue, DatabaseTransaction, EntityTrait, Set, Value};
+use common::{probes, write_rows};
+use sea_orm::{ActiveValue, ConnectionTrait, DatabaseTransaction, EntityTrait, Schema, Set, Value};
 use seaography::{
     async_graphql::dynamic::ResolverContext, Builder, BuilderContext, GuardAction, OperationType,
 };
@@ -32,6 +32,29 @@ async fn schema_with(hooks: ComposedWriteSetHooks) -> seaography::async_graphql:
         .data(hooks)
         .finish()
         .expect("build write-set schema")
+}
+
+async fn schema_with_two_entities(
+    hooks: ComposedWriteSetHooks,
+) -> seaography::async_graphql::dynamic::Schema {
+    let database = common::database_with_write_rows().await;
+    let create =
+        Schema::new(database.get_database_backend()).create_table_from_entity(probes::Entity);
+    database
+        .execute(&create)
+        .await
+        .expect("create probes table");
+    let mut builder = Builder::new(&CONTEXT, database.clone());
+    seaography::register_entity!(builder, write_rows, mutation: false);
+    seaography::register_entity!(builder, probes, mutation: false);
+    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
+    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
+    builder
+        .schema_builder()
+        .data(database)
+        .data(hooks)
+        .finish()
+        .expect("build two-entity write-set schema")
 }
 
 fn active_value<T: Clone + Into<Value>>(value: &ActiveValue<T>) -> Option<T> {
@@ -227,7 +250,10 @@ async fn create(
 
 #[tokio::test]
 async fn sibling_uniqueness_blocks_create_and_update_and_rolls_back() {
-    let schema = schema_with(ComposedWriteSetHooks::default().add(OneActivePerParent)).await;
+    let schema = schema_with(
+        ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(OneActivePerParent),
+    )
+    .await;
     assert!(create(&schema, 7, true, 1).await.errors.is_empty());
 
     let rejected_create = create(&schema, 7, true, 1).await;
@@ -260,7 +286,9 @@ async fn sibling_uniqueness_blocks_create_and_update_and_rolls_back() {
 
 #[tokio::test]
 async fn revision_guard_blocks_stale_and_advances_current_revision() {
-    let schema = schema_with(ComposedWriteSetHooks::default().add(RevisionGuard)).await;
+    let schema =
+        schema_with(ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(RevisionGuard))
+            .await;
     assert!(create(&schema, 1, false, 4).await.errors.is_empty());
 
     let stale = schema
@@ -283,7 +311,8 @@ async fn revision_guard_blocks_stale_and_advances_current_revision() {
 
 #[tokio::test]
 async fn amendments_apply_to_every_row_in_the_set() {
-    let schema = schema_with(ComposedWriteSetHooks::default().add(StampSet)).await;
+    let schema =
+        schema_with(ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(StampSet)).await;
     assert!(create(&schema, 9, false, 1).await.errors.is_empty());
     assert!(create(&schema, 9, false, 1).await.errors.is_empty());
 
@@ -309,9 +338,9 @@ async fn composed_hooks_run_in_order_and_stop_at_the_first_block() {
     let blocker = Arc::new(AtomicUsize::new(0));
     let skipped = Arc::new(AtomicUsize::new(0));
     let hooks = ComposedWriteSetHooks::default()
-        .add(CountThenAllow(first.clone()))
-        .add(CountThenBlock(blocker.clone(), "first block"))
-        .add(CountThenBlock(skipped.clone(), "later block"));
+        .add_for::<write_rows::Entity>(CountThenAllow(first.clone()))
+        .add_for::<write_rows::Entity>(CountThenBlock(blocker.clone(), "first block"))
+        .add_for::<write_rows::Entity>(CountThenBlock(skipped.clone(), "later block"));
     let schema = schema_with(hooks).await;
 
     let response = create(&schema, 1, false, 1).await;
@@ -323,10 +352,31 @@ async fn composed_hooks_run_in_order_and_stop_at_the_first_block() {
 }
 
 #[tokio::test]
+async fn entity_scoped_hook_cannot_observe_or_block_another_entity() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let hooks = ComposedWriteSetHooks::default()
+        .add_for::<write_rows::Entity>(CountThenBlock(calls.clone(), "write rows only"));
+    let schema = schema_with_two_entities(hooks).await;
+
+    let unrelated = schema
+        .execute(r#"mutation { probesCreateOne(data: { value: "allowed" }) { id } }"#)
+        .await;
+    assert!(unrelated.errors.is_empty(), "{:?}", unrelated.errors);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let scoped = create(&schema, 1, false, 1).await;
+    assert_eq!(scoped.errors.len(), 1);
+    assert!(scoped.errors[0].message.contains("write rows only"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn delete_write_set_exposes_fetched_old_rows() {
     let seen = Arc::new(AtomicUsize::new(0));
-    let schema =
-        schema_with(ComposedWriteSetHooks::default().add(ObserveDelete(seen.clone()))).await;
+    let schema = schema_with(
+        ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(ObserveDelete(seen.clone())),
+    )
+    .await;
     assert!(create(&schema, 42, false, 1).await.errors.is_empty());
     assert!(create(&schema, 42, false, 1).await.errors.is_empty());
 
@@ -340,8 +390,9 @@ async fn delete_write_set_exposes_fetched_old_rows() {
 #[tokio::test]
 async fn write_set_hook_registration_does_not_change_sdl() {
     let plain = schema_with(ComposedWriteSetHooks::default()).await.sdl();
-    let hooked = schema_with(ComposedWriteSetHooks::default().add(StampSet))
-        .await
-        .sdl();
+    let hooked =
+        schema_with(ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(StampSet))
+            .await
+            .sdl();
     assert_eq!(hooked, plain);
 }

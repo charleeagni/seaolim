@@ -7,9 +7,9 @@
 //! inside the builders' open transaction after every row save hook and
 //! before any row is persisted.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 
-use sea_orm::{entity::prelude::async_trait, DatabaseTransaction};
+use sea_orm::{entity::prelude::async_trait, DatabaseTransaction, EntityTrait};
 use seaography::{async_graphql::dynamic::ResolverContext, GuardAction, OperationType};
 
 /// One row in a mutation's write set.
@@ -38,6 +38,14 @@ impl WriteSetRow<'_> {
             Self::Create { active_model }
             | Self::Update { active_model, .. }
             | Self::Delete { active_model, .. } => active_model.downcast_mut(),
+        }
+    }
+
+    pub(crate) fn active_model(&self) -> &(dyn Any + Send) {
+        match self {
+            Self::Create { active_model }
+            | Self::Update { active_model, .. }
+            | Self::Delete { active_model, .. } => &**active_model,
         }
     }
 
@@ -71,22 +79,29 @@ pub trait WriteSetHook: Send + Sync {
 
 /// Application-owned composition for [`WriteSetHook`] implementations.
 ///
-/// Hooks run in registration order and see amendments made by earlier hooks.
-/// Dispatch stops at the first `Block`. Attach one value to the schema with
-/// `.data(ComposedWriteSetHooks::default().add(MyHook))`.
+/// Register every rule for its SeaORM entity with [`Self::add_for`]. Rules run
+/// in registration order for that entity and see amendments made by earlier
+/// rules. Dispatch stops at the first `Block`.
 #[derive(Default)]
 pub struct ComposedWriteSetHooks {
-    hooks: Vec<Box<dyn WriteSetHook>>,
+    hooks: Vec<ScopedWriteSetHook>,
+}
+
+struct ScopedWriteSetHook {
+    entity: TypeId,
+    hook: Box<dyn WriteSetHook>,
 }
 
 impl ComposedWriteSetHooks {
-    #[allow(clippy::should_implement_trait)]
-    pub fn add<T: WriteSetHook + 'static>(mut self, hook: T) -> Self {
-        self.hooks.push(Box::new(hook));
+    pub fn add_for<T: EntityTrait + 'static>(mut self, hook: impl WriteSetHook + 'static) -> Self {
+        self.hooks.push(ScopedWriteSetHook {
+            entity: TypeId::of::<T>(),
+            hook: Box::new(hook),
+        });
         self
     }
 
-    pub(crate) async fn run(
+    pub(crate) async fn run<T: EntityTrait + 'static>(
         &self,
         ctx: &ResolverContext<'_>,
         entity: &str,
@@ -94,8 +109,13 @@ impl ComposedWriteSetHooks {
         transaction: &DatabaseTransaction,
         rows: &mut [WriteSetRow<'_>],
     ) -> GuardAction {
-        for hook in &self.hooks {
-            if let GuardAction::Block(reason) = hook
+        for registration in self
+            .hooks
+            .iter()
+            .filter(|registration| registration.entity == TypeId::of::<T>())
+        {
+            if let GuardAction::Block(reason) = registration
+                .hook
                 .before_write_set(ctx, entity, action, transaction, rows)
                 .await
             {
@@ -106,7 +126,7 @@ impl ComposedWriteSetHooks {
     }
 }
 
-pub(crate) async fn run_write_set_hooks(
+pub(crate) async fn run_write_set_hooks<T: EntityTrait + 'static>(
     ctx: &ResolverContext<'_>,
     entity: &str,
     action: OperationType,
@@ -116,5 +136,15 @@ pub(crate) async fn run_write_set_hooks(
     let Some(hooks) = ctx.data_opt::<ComposedWriteSetHooks>() else {
         return GuardAction::Allow;
     };
-    hooks.run(ctx, entity, action, transaction, rows).await
+    let result = hooks.run::<T>(ctx, entity, action, transaction, rows).await;
+    match result {
+        GuardAction::Allow => {
+            crate::signals::refresh_write_set_rows(ctx, entity, rows);
+            GuardAction::Allow
+        }
+        GuardAction::Block(reason) => {
+            crate::signals::discard_write_set_rows(ctx, entity);
+            GuardAction::Block(reason)
+        }
+    }
 }

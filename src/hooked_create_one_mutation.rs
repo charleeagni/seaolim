@@ -100,7 +100,7 @@ impl HookedCreateOneMutationBuilder {
                     let mut write_set = [WriteSetRow::Create {
                         active_model: &mut active_model,
                     }];
-                    if let GuardAction::Block(reason) = run_write_set_hooks(
+                    if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
                         &ctx,
                         &object_name,
                         OperationType::Create,

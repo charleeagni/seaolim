@@ -105,7 +105,7 @@ impl HookedDeleteMutationBuilder {
                             active_model,
                         })
                         .collect();
-                    if let GuardAction::Block(reason) = run_write_set_hooks(
+                    if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
                         &ctx,
                         &object_name,
                         OperationType::Delete,

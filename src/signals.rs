@@ -12,8 +12,8 @@
 //! signals fire with `row: None` there. Served by this crate's hooked
 //! builders, the save hook runs per row on update and delete too, and
 //! signals carry the row on all three paths (`tests/signals.rs`).
-//! A later [`crate::WriteSetHook`] amendment is not reflected in this
-//! payload because signals capture at the earlier per-row save-hook point.
+//! Hooked builders refresh captured rows after [`crate::WriteSetHook`]
+//! amendments, so handlers receive the row that is actually persisted.
 //!
 //! Callers must attach a fresh `SignalBuffer` to each request —
 //! `Request::new(query).data(SignalBuffer::default())` — so concurrent
@@ -42,28 +42,73 @@ type HandlerFn = Arc<
         + Sync,
 >;
 
+use crate::WriteSetRow;
+
 /// Per-request store carrying rows from the save hook to `entity_watch`.
 /// Attach one to each GraphQL request via `.data(SignalBuffer::default())`.
 #[derive(Default)]
 pub struct SignalBuffer {
-    rows: Mutex<Vec<(String, CapturedRow)>>,
+    rows: Mutex<Vec<BufferedRow>>,
+}
+
+struct BufferedRow {
+    entity: String,
+    row: CapturedRow,
+    capture: CaptureFn,
 }
 
 impl SignalBuffer {
-    fn capture(&self, entity: &str, row: CapturedRow) {
+    fn capture(&self, entity: &str, row: CapturedRow, capture: CaptureFn) {
         self.rows
             .lock()
             .expect("signal buffer poisoned")
-            .push((entity.to_owned(), row));
+            .push(BufferedRow {
+                entity: entity.to_owned(),
+                row,
+                capture,
+            });
+    }
+
+    fn refresh(&self, entity: &str, write_set: &[WriteSetRow<'_>]) {
+        let mut rows = self.rows.lock().expect("signal buffer poisoned");
+        let buffered = rows.iter_mut().filter(|row| row.entity == entity);
+        for (buffered, amended) in buffered.zip(write_set) {
+            if let Some(row) = (buffered.capture)(amended.active_model()) {
+                buffered.row = row;
+            }
+        }
+    }
+
+    fn discard(&self, entity: &str) {
+        self.rows
+            .lock()
+            .expect("signal buffer poisoned")
+            .retain(|row| row.entity != entity);
     }
 
     fn drain(&self, entity: &str) -> Vec<CapturedRow> {
         let mut rows = self.rows.lock().expect("signal buffer poisoned");
         let (matching, rest) = std::mem::take(&mut *rows)
             .into_iter()
-            .partition(|(e, _)| e == entity);
+            .partition(|row| row.entity == entity);
         *rows = rest;
-        matching.into_iter().map(|(_, row)| row).collect()
+        matching.into_iter().map(|buffered| buffered.row).collect()
+    }
+}
+
+pub(crate) fn refresh_write_set_rows(
+    ctx: &ResolverContext<'_>,
+    entity: &str,
+    rows: &[WriteSetRow<'_>],
+) {
+    if let Ok(buffer) = ctx.data::<SignalBuffer>() {
+        buffer.refresh(entity, rows);
+    }
+}
+
+pub(crate) fn discard_write_set_rows(ctx: &ResolverContext<'_>, entity: &str) {
+    if let Ok(buffer) = ctx.data::<SignalBuffer>() {
+        buffer.discard(entity);
     }
 }
 
@@ -148,7 +193,7 @@ impl LifecycleHooksInterface for Signals {
         if let Ok(buffer) = ctx.data::<SignalBuffer>() {
             for subscription in self.subscriptions.iter().filter(|s| s.entity == entity) {
                 if let Some(row) = (subscription.capture)(active_model) {
-                    buffer.capture(entity, row);
+                    buffer.capture(entity, row, subscription.capture.clone());
                     break;
                 }
             }
