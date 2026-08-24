@@ -13,9 +13,10 @@
 //! what rule governs a set. `prepare` answers only "which rows does this
 //! field write, in what order".
 //!
-//! The field returns a non-null list of the entity object.
-//! [`RestrictedMutationField::nullable`] and
-//! [`RestrictedMutationField::returns_boolean`] do not apply here.
+//! The field returns a non-null list of the entity object by default.
+//! [`RestrictedMutationField::returns_boolean`] projects any non-empty write
+//! set to `true`, which preserves existing success-flag delete contracts.
+//! [`RestrictedMutationField::nullable`] does not apply here.
 
 use sea_orm::{
     entity::prelude::async_trait, ActiveModelTrait, DatabaseConnection, DatabaseTransaction,
@@ -128,9 +129,14 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
 {
     let context = builder.context;
     let object_name = EntityObjectBuilder { context }.type_name::<T>();
-    let output_type = TypeRef::named_nn_list_nn(&object_name);
+    let output_type = if declaration.returns_boolean {
+        TypeRef::named_nn(TypeRef::BOOLEAN)
+    } else {
+        TypeRef::named_nn_list_nn(&object_name)
+    };
     let action = declaration.action;
     let hook_owns_authorization = declaration.hook_owns_authorization;
+    let returns_boolean = declaration.returns_boolean;
     let hook = std::sync::Arc::new(hook);
     let hooks = &context.hooks;
     let mut field = Field::new(declaration.name, output_type, move |ctx| {
@@ -193,9 +199,13 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
             }
             permit.committed();
 
-            Ok(Some(FieldValue::list(
-                rows.into_iter().map(FieldValue::owned_any),
-            )))
+            if returns_boolean {
+                Ok(Some(FieldValue::value(!rows.is_empty())))
+            } else {
+                Ok(Some(FieldValue::list(
+                    rows.into_iter().map(FieldValue::owned_any),
+                )))
+            }
         })
     });
     for argument in declaration.arguments {

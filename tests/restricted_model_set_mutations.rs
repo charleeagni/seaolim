@@ -27,6 +27,8 @@ use seaolim::{
 /// selection concern; assigning the ranks is the cross-row rule below.
 struct ReorderChildren;
 
+struct DeleteChildren;
+
 #[sea_orm::prelude::async_trait::async_trait]
 impl RestrictedModelSetMutation<write_rows::Entity, write_rows::ActiveModel> for ReorderChildren {
     async fn prepare(
@@ -66,6 +68,28 @@ impl RestrictedModelSetMutation<write_rows::Entity, write_rows::ActiveModel> for
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        Ok(PreparedModelSet::new(writes, ()))
+    }
+}
+
+#[sea_orm::prelude::async_trait::async_trait]
+impl RestrictedModelSetMutation<write_rows::Entity, write_rows::ActiveModel> for DeleteChildren {
+    async fn prepare(
+        &self,
+        ctx: &ResolverContext<'_>,
+        transaction: &DatabaseTransaction,
+    ) -> Result<PreparedModelSet<write_rows::ActiveModel, write_rows::Model>> {
+        let parent_id = ctx.args.try_get("parent_id")?.i64()?;
+        let writes = write_rows::Entity::find()
+            .filter(write_rows::Column::ParentId.eq(parent_id))
+            .all(transaction)
+            .await?
+            .into_iter()
+            .map(|model| ModelSetWrite::Delete {
+                active_model: model.clone().into_active_model(),
+                model,
+            })
+            .collect();
         Ok(PreparedModelSet::new(writes, ()))
     }
 }
@@ -149,6 +173,16 @@ async fn schema_with(
             )),
         ReorderChildren,
     );
+    register_restricted_model_set_mutation::<write_rows::Entity, write_rows::ActiveModel, _>(
+        &mut builder,
+        RestrictedMutationField::new("delete_children", OperationType::Delete)
+            .argument(InputValue::new(
+                "parent_id",
+                TypeRef::named_nn(TypeRef::INT),
+            ))
+            .returns_boolean(),
+        DeleteChildren,
+    );
     let schema = builder
         .schema_builder()
         .data(database.clone())
@@ -188,6 +222,27 @@ async fn set_hook_amends_siblings_and_the_field_keeps_its_flat_shape() {
         response.data.to_string(),
         r#"{reorder_children: [{id: 3, revision: 0}, {id: 1, revision: 1}, {id: 2, revision: 2}]}"#
     );
+}
+
+#[tokio::test]
+async fn a_set_delete_can_preserve_a_boolean_success_contract() {
+    let (schema, database) = schema_with(ComposedWriteSetHooks::default()).await;
+
+    assert!(schema
+        .sdl()
+        .contains("delete_children(parent_id: Int!): Boolean!"));
+
+    let response = schema
+        .execute(Request::new("mutation { delete_children(parent_id: 1) }"))
+        .await;
+
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(response.data.to_string(), "{delete_children: true}");
+    assert!(write_rows::Entity::find()
+        .all(&database)
+        .await
+        .expect("read rows after delete")
+        .is_empty());
 }
 
 #[tokio::test]

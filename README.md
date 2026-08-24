@@ -173,6 +173,11 @@ register_restricted_model_set_mutation::<notes::Entity, notes::ActiveModel, _>(
 );
 ```
 
+Call `.returns_boolean()` on the field declaration when an existing set write,
+such as a delete with reassignment, returns a success flag instead of rows.
+The registrar still runs every hook and persists the full set in one
+transaction, then returns whether the set affected at least one row.
+
 `prepare` answers "which rows, in what order". Everything that reads or
 amends siblings belongs in the write-set hook, so an application still finds
 one rule per entity in one composed place. `tests/restricted_model_set_mutations.rs`
