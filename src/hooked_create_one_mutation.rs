@@ -88,55 +88,70 @@ impl HookedCreateOneMutationBuilder {
                         input_object,
                     )?;
 
-                    if let GuardAction::Block(reason) = hooks.before_active_model_save(
-                        &ctx,
-                        &object_name,
-                        OperationType::Create,
-                        &mut active_model,
-                    ) {
-                        return Err(guard_error(reason, "Blocked by before_active_model_save."));
-                    }
+                    // The save hook captures signal rows; every abort from
+                    // here to commit must discard them (`crate::signals`).
+                    let result =
+                        crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                            if let GuardAction::Block(reason) = hooks.before_active_model_save(
+                                &ctx,
+                                &object_name,
+                                OperationType::Create,
+                                &mut active_model,
+                            ) {
+                                return Err(guard_error(
+                                    reason,
+                                    "Blocked by before_active_model_save.",
+                                ));
+                            }
 
-                    let mut write_set = [WriteSetRow::Create {
-                        active_model: &mut active_model,
-                    }];
-                    if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
-                        &ctx,
-                        &object_name,
-                        OperationType::Create,
-                        &transaction,
-                        &mut write_set,
-                    )
-                    .await
-                    {
-                        return Err(guard_error(reason, "Write-set hook blocked the create."));
-                    }
+                            let mut write_set = [WriteSetRow::Create {
+                                active_model: &mut active_model,
+                            }];
+                            if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                                &ctx,
+                                &object_name,
+                                OperationType::Create,
+                                &transaction,
+                                &mut write_set,
+                            )
+                            .await
+                            {
+                                return Err(guard_error(
+                                    reason,
+                                    "Write-set hook blocked the create.",
+                                ));
+                            }
 
-                    let result = active_model.insert(&transaction).await?;
+                            let result = active_model.insert(&transaction).await?;
 
-                    if let Some(filter) =
-                        hooks.entity_filter(&ctx, &object_name, OperationType::Create)
-                    {
-                        let mut primary_key = Condition::all();
-                        for key in <T::PrimaryKey as Iterable>::iter() {
-                            let column = key.into_column();
-                            primary_key = primary_key.add(column.eq(result.get(column)));
-                        }
-                        let in_scope = T::find()
-                            .filter(primary_key)
-                            .filter(filter)
-                            .one(&transaction)
-                            .await?
-                            .is_some();
-                        if !in_scope {
-                            return Err(guard_error(
-                                Some("created row is outside the caller's scope".to_owned()),
-                                "Entity filter rejected the create.",
-                            ));
-                        }
-                    }
+                            if let Some(filter) =
+                                hooks.entity_filter(&ctx, &object_name, OperationType::Create)
+                            {
+                                let mut primary_key = Condition::all();
+                                for key in <T::PrimaryKey as Iterable>::iter() {
+                                    let column = key.into_column();
+                                    primary_key = primary_key.add(column.eq(result.get(column)));
+                                }
+                                let in_scope = T::find()
+                                    .filter(primary_key)
+                                    .filter(filter)
+                                    .one(&transaction)
+                                    .await?
+                                    .is_some();
+                                if !in_scope {
+                                    return Err(guard_error(
+                                        Some(
+                                            "created row is outside the caller's scope".to_owned(),
+                                        ),
+                                        "Entity filter rejected the create.",
+                                    ));
+                                }
+                            }
 
-                    transaction.commit().await?;
+                            transaction.commit().await?;
+                            Ok(result)
+                        })
+                        .await?;
 
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Create)

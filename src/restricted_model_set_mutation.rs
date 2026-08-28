@@ -155,45 +155,62 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
             let transaction = database.begin().await?;
             let PreparedModelSet { mut writes, permit } = hook.prepare(&ctx, &transaction).await?;
 
-            for write in writes.iter_mut() {
-                run_save_hook(hooks, &ctx, &object_name, action, write.active_model_mut())?;
-            }
+            // The save hook captures signal rows; every abort from here to
+            // commit must discard them (`crate::signals`).
+            let rows = crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                for write in writes.iter_mut() {
+                    run_save_hook(hooks, &ctx, &object_name, action, write.active_model_mut())?;
+                }
 
-            let mut write_set: Vec<_> = writes
-                .iter_mut()
-                .map(ModelSetWrite::as_write_set_row)
-                .collect();
-            if let GuardAction::Block(reason) =
-                run_write_set_hooks::<T>(&ctx, &object_name, action, &transaction, &mut write_set)
-                    .await
-            {
-                return Err(guard_error(reason, "Write-set hook blocked the write."));
-            }
-            drop(write_set);
+                let mut write_set: Vec<_> = writes
+                    .iter_mut()
+                    .map(ModelSetWrite::as_write_set_row)
+                    .collect();
+                if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                    &ctx,
+                    &object_name,
+                    action,
+                    &transaction,
+                    &mut write_set,
+                )
+                .await
+                {
+                    return Err(guard_error(reason, "Write-set hook blocked the write."));
+                }
+                drop(write_set);
 
-            let mut rows = Vec::with_capacity(writes.len());
-            for write in writes {
-                match write {
-                    ModelSetWrite::Insert(active_model) => {
-                        let model = active_model.insert(&transaction).await?;
-                        enforce_create_filter::<T>(hooks, &ctx, &object_name, &transaction, &model)
+                let mut rows = Vec::with_capacity(writes.len());
+                for write in writes {
+                    match write {
+                        ModelSetWrite::Insert(active_model) => {
+                            let model = active_model.insert(&transaction).await?;
+                            enforce_create_filter::<T>(
+                                hooks,
+                                &ctx,
+                                &object_name,
+                                &transaction,
+                                &model,
+                            )
                             .await?;
-                        rows.push(model);
-                    }
-                    ModelSetWrite::Update { active_model, .. } => {
-                        rows.push(active_model.update(&transaction).await?);
-                    }
-                    ModelSetWrite::Delete {
-                        model,
-                        active_model,
-                    } => {
-                        active_model.delete(&transaction).await?;
-                        rows.push(model);
+                            rows.push(model);
+                        }
+                        ModelSetWrite::Update { active_model, .. } => {
+                            rows.push(active_model.update(&transaction).await?);
+                        }
+                        ModelSetWrite::Delete {
+                            model,
+                            active_model,
+                        } => {
+                            active_model.delete(&transaction).await?;
+                            rows.push(model);
+                        }
                     }
                 }
-            }
 
-            transaction.commit().await?;
+                transaction.commit().await?;
+                Ok(rows)
+            })
+            .await?;
             if !rows.is_empty() {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }

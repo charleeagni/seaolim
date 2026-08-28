@@ -14,6 +14,9 @@
 //! signals carry the row on all three paths (`tests/signals.rs`).
 //! Hooked builders refresh captured rows after [`crate::WriteSetHook`]
 //! amendments, so handlers receive the row that is actually persisted.
+//! Builders discard captured rows on every abort path after capture, so a
+//! failed mutation cannot leak rows into a later mutation's drain within the
+//! same request.
 //!
 //! Callers must attach a fresh `SignalBuffer` to each request —
 //! `Request::new(query).data(SignalBuffer::default())` — so concurrent
@@ -110,6 +113,22 @@ pub(crate) fn discard_write_set_rows(ctx: &ResolverContext<'_>, entity: &str) {
     if let Ok(buffer) = ctx.data::<SignalBuffer>() {
         buffer.discard(entity);
     }
+}
+
+/// Run the fallible span between signal capture and commit, discarding the
+/// entity's captured rows if it errors. Without this, an aborted mutation
+/// leaves stale rows behind and the next mutation in the same request drains
+/// them as phantom signals labeled with its own [`OperationType`].
+pub(crate) async fn discard_captured_rows_on_error<T>(
+    ctx: &ResolverContext<'_>,
+    entity: &str,
+    span: impl Future<Output = seaography::async_graphql::Result<T>>,
+) -> seaography::async_graphql::Result<T> {
+    let result = span.await;
+    if result.is_err() {
+        discard_write_set_rows(ctx, entity);
+    }
+    result
 }
 
 struct Subscription {

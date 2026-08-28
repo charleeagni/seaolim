@@ -84,46 +84,59 @@ impl HookedDeleteMutationBuilder {
                         .all(&transaction)
                         .await?;
 
-                    let mut writes = Vec::with_capacity(models.len());
-                    for model in models {
-                        let mut row: A = model.clone().into_active_model();
-                        if let GuardAction::Block(reason) = hooks.before_active_model_save(
-                            &ctx,
-                            &object_name,
-                            OperationType::Delete,
-                            &mut row,
-                        ) {
-                            return Err(guard_error(reason, "Save hook blocked the delete."));
-                        }
-                        writes.push((model, row));
-                    }
+                    // The save hook captures signal rows; every abort from
+                    // here to commit must discard them (`crate::signals`).
+                    let rows_affected =
+                        crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                            let mut writes = Vec::with_capacity(models.len());
+                            for model in models {
+                                let mut row: A = model.clone().into_active_model();
+                                if let GuardAction::Block(reason) = hooks.before_active_model_save(
+                                    &ctx,
+                                    &object_name,
+                                    OperationType::Delete,
+                                    &mut row,
+                                ) {
+                                    return Err(guard_error(
+                                        reason,
+                                        "Save hook blocked the delete.",
+                                    ));
+                                }
+                                writes.push((model, row));
+                            }
 
-                    let mut write_set: Vec<_> = writes
-                        .iter_mut()
-                        .map(|(old_model, active_model)| WriteSetRow::Delete {
-                            old_model,
-                            active_model,
+                            let mut write_set: Vec<_> = writes
+                                .iter_mut()
+                                .map(|(old_model, active_model)| WriteSetRow::Delete {
+                                    old_model,
+                                    active_model,
+                                })
+                                .collect();
+                            if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                                &ctx,
+                                &object_name,
+                                OperationType::Delete,
+                                &transaction,
+                                &mut write_set,
+                            )
+                            .await
+                            {
+                                return Err(guard_error(
+                                    reason,
+                                    "Write-set hook blocked the delete.",
+                                ));
+                            }
+                            drop(write_set);
+
+                            let mut rows_affected: u64 = 0;
+                            for (_, row) in writes {
+                                rows_affected += row.delete(&transaction).await?.rows_affected;
+                            }
+
+                            transaction.commit().await?;
+                            Ok(rows_affected)
                         })
-                        .collect();
-                    if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
-                        &ctx,
-                        &object_name,
-                        OperationType::Delete,
-                        &transaction,
-                        &mut write_set,
-                    )
-                    .await
-                    {
-                        return Err(guard_error(reason, "Write-set hook blocked the delete."));
-                    }
-                    drop(write_set);
-
-                    let mut rows_affected: u64 = 0;
-                    for (_, row) in writes {
-                        rows_affected += row.delete(&transaction).await?.rows_affected;
-                    }
-
-                    transaction.commit().await?;
+                        .await?;
 
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Delete)
