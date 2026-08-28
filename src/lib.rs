@@ -25,6 +25,7 @@
 //! Seaography did at the pinned version; ADR 0001 records why this is a
 //! library and not a fork.
 
+pub mod arguments;
 pub mod composed_hooks;
 pub mod generated_mutations;
 pub mod hooked_create_one_mutation;
@@ -35,13 +36,14 @@ pub mod restricted_model_set_mutation;
 pub mod signals;
 pub mod write_set_hooks;
 
+pub use arguments::{id_argument, string_argument};
 pub use composed_hooks::ComposedHooks;
 pub use generated_mutations::{register_generated_mutations, GeneratedMutations};
 pub use hooked_create_one_mutation::register_hooked_create_one;
 pub use hooked_delete_mutation::register_hooked_delete;
 pub use hooked_update_mutation::register_hooked_update;
 pub use restricted_model_mutation::{
-    mutation_error, register_restricted_model_mutation, string_argument, ModelWrite,
+    mutation_error, register_restricted_model_mutation, ModelWrite,
     PreparedModelWrite, RestrictedModelMutation, RestrictedMutationField, WritePermit,
 };
 pub use restricted_model_set_mutation::{

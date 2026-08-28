@@ -246,10 +246,6 @@ pub(crate) fn run_save_hook<A: 'static>(
     }
 }
 
-pub fn string_argument(name: impl Into<String>) -> InputValue {
-    InputValue::new(name, TypeRef::named_nn(TypeRef::STRING))
-}
-
 pub fn mutation_error(message: impl Into<String>) -> Error {
     Error::new(message)
 }
