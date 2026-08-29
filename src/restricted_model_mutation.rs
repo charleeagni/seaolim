@@ -14,7 +14,7 @@ use sea_orm::{
 use seaography::{
     async_graphql::{
         dynamic::{Field, FieldFuture, FieldValue, InputValue, ResolverContext, TypeRef},
-        Error, Result,
+        Result,
     },
     guard_error, Builder, DatabaseContext, EntityObjectBuilder, GuardAction, OperationType,
     UserContext,
@@ -261,8 +261,4 @@ pub(crate) fn run_save_hook<A: 'static>(
         GuardAction::Allow => Ok(()),
         GuardAction::Block(reason) => Err(guard_error(reason, "Save hook blocked the write.")),
     }
-}
-
-pub fn mutation_error(message: impl Into<String>) -> Error {
-    Error::new(message)
 }

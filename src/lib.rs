@@ -37,6 +37,7 @@ pub mod generated_mutations;
 pub mod hooked_create_one_mutation;
 pub mod hooked_delete_mutation;
 pub mod hooked_update_mutation;
+pub mod mutation_error;
 pub mod restricted_model_mutation;
 pub mod restricted_model_set_mutation;
 pub mod serializer;
@@ -48,9 +49,10 @@ pub use generated_mutations::{register_generated_mutations, GeneratedMutations};
 pub use hooked_create_one_mutation::register_hooked_create_one;
 pub use hooked_delete_mutation::register_hooked_delete;
 pub use hooked_update_mutation::register_hooked_update;
+pub use mutation_error::{error_keys, mutation_error, ErrorExtension};
 pub use restricted_model_mutation::{
-    mutation_error, register_restricted_model_mutation, ModelWrite, PreparedModelWrite,
-    RestrictedModelMutation, RestrictedMutationField, WritePermit,
+    register_restricted_model_mutation, ModelWrite, PreparedModelWrite, RestrictedModelMutation,
+    RestrictedMutationField, WritePermit,
 };
 pub use restricted_model_set_mutation::{
     register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
