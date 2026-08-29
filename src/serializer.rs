@@ -2,12 +2,12 @@
 //! owns an entity's data contract, structured verbatim after Django REST
 //! Framework's serializer.
 //!
-//! Slots implemented here (CODING-1248): per-row `validate()` and the
-//! persistence owners `create()`/`update()` with a callable default. The
-//! hooked create-one and update builders drive their writes through the
+//! Slots: per-row `validate()`, the persistence owners `create()`/`update()`
+//! with a callable default, list-level [`Serializer::validate_list`] over the
+//! complete write set, and post-commit [`Serializer::on_commit`]. The hooked
+//! builders and the restricted mutations drive their writes through the
 //! entity's registered [`Serializer`]; entities without one keep the plain
-//! write path. List-level validation and `on_commit()` land with
-//! CODING-1249. Registration is schema data ([`Serializers`]), so a
+//! write path. Registration is schema data ([`Serializers`]), so a
 //! registered serializer never changes the SDL.
 //!
 //! # The callable default and the forgotten-default-call guardrail
@@ -33,9 +33,52 @@ use sea_orm::{
     entity::prelude::async_trait, ActiveModelBehavior, ActiveModelTrait, DatabaseTransaction,
     EntityTrait, IntoActiveModel,
 };
-use seaography::async_graphql;
+use seaography::{async_graphql, OperationType};
+
+use crate::signals::SignalBuffer;
 
 type ModelOf<A> = <<A as ActiveModelTrait>::Entity as EntityTrait>::Model;
+
+/// One member of the write set handed to [`Serializer::validate_list`]: the
+/// row about to be persisted (or deleted), typed for the serializer's
+/// entity. Update and delete pair the mutable row with the fetched old row.
+pub enum WriteSetEntry<'a, A>
+where
+    A: ActiveModelTrait,
+{
+    Create {
+        row: &'a mut A,
+    },
+    Update {
+        old_row: &'a ModelOf<A>,
+        row: &'a mut A,
+    },
+    Delete {
+        old_row: &'a ModelOf<A>,
+        row: &'a mut A,
+    },
+}
+
+impl<A> WriteSetEntry<'_, A>
+where
+    A: ActiveModelTrait,
+{
+    /// The mutable row the mutation will persist (for delete: the fetched
+    /// row the builder is about to delete).
+    pub fn row_mut(&mut self) -> &mut A {
+        match self {
+            Self::Create { row } | Self::Update { row, .. } | Self::Delete { row, .. } => row,
+        }
+    }
+
+    /// The fetched row for update and delete members; `None` on create.
+    pub fn old_row(&self) -> Option<&ModelOf<A>> {
+        match self {
+            Self::Create { .. } => None,
+            Self::Update { old_row, .. } | Self::Delete { old_row, .. } => Some(old_row),
+        }
+    }
+}
 
 /// One entity's data contract, DRF serializer shaped. Implement it once per
 /// entity, in the entity's own file, and register it with [`Serializers`].
@@ -85,6 +128,46 @@ where
     ) -> async_graphql::Result<ModelOf<A>> {
         let _ = old_row;
         default_update.call(row).await
+    }
+
+    /// Cross-row validation over the complete write set, DRF
+    /// `ListSerializer` semantics: author the child serializer once and
+    /// seaolim provides the list wrapper. In DRF this slot is the list
+    /// wrapper's `validate`; Rust forbids a second method named `validate`
+    /// on one trait, so the slot is `validate_list`.
+    ///
+    /// Runs once per mutation, inside the open transaction, after every row
+    /// has passed per-row [`Serializer::validate`] and before any row is
+    /// persisted. The write set carries create rows, and update and delete
+    /// rows paired with their fetched old models. The slot may amend rows or
+    /// reject the whole set; it must not persist anything itself — reads go
+    /// through `transaction`, which observes the same snapshot the pending
+    /// writes will commit into. A rejection aborts the mutation and rolls
+    /// back the transaction with no row persisted. The default accepts every
+    /// write set.
+    async fn validate_list(
+        &self,
+        transaction: &DatabaseTransaction,
+        write_set: &mut [WriteSetEntry<'_, A>],
+    ) -> Result<(), String> {
+        let _ = (transaction, write_set);
+        Ok(())
+    }
+
+    /// Post-commit observation, once per affected row, carrying the row as
+    /// persisted (post-amendment; for delete, the row that died). Runs after
+    /// the mutation's transaction has committed. Observation only: it cannot
+    /// veto or roll back the write, and its unit return means an overriding
+    /// slot cannot surface an error as a mutation failure (the Rust shape of
+    /// "errors are not surfaced"). Delivery rides the crate's signal-buffer
+    /// machinery, so callers must attach a fresh [`SignalBuffer`] to each
+    /// request for this slot to fire.
+    ///
+    /// The name is `on_commit`, never `post_save`: Django's `post_save`
+    /// fires pre-commit, and this slot has `transaction.on_commit`
+    /// semantics — it never fires for an aborted mutation.
+    async fn on_commit(&self, action: OperationType, row: &ModelOf<A>) {
+        let _ = (action, row);
     }
 }
 
@@ -255,4 +338,48 @@ where
     ModelOf<A>: IntoActiveModel<A> + Sync,
 {
     ctx.data_opt::<Serializers>()?.get::<A>()
+}
+
+/// Capture one persisted row for [`Serializer::on_commit`] delivery. Runs
+/// pre-commit, inside the builders' fallible span, so the signal-buffer
+/// discard hygiene drops the row on every abort path and an aborted
+/// mutation never reaches `on_commit`. No-op without a registered
+/// serializer or a per-request [`SignalBuffer`].
+pub(crate) fn capture_on_commit_row<A>(
+    ctx: &seaography::async_graphql::dynamic::ResolverContext<'_>,
+    entity: &str,
+    row: &ModelOf<A>,
+) where
+    A: ActiveModelTrait + ActiveModelBehavior + Send + 'static,
+    ModelOf<A>: IntoActiveModel<A> + Send + Sync,
+{
+    if serializer_for::<A>(ctx).is_none() {
+        return;
+    }
+    if let Ok(buffer) = ctx.data::<SignalBuffer>() {
+        buffer.capture_committed_model(entity, Arc::new(row.clone()));
+    }
+}
+
+/// Drain the entity's captured rows after commit and call the serializer's
+/// [`Serializer::on_commit`] once per row, in persistence order.
+pub(crate) async fn deliver_on_commit<A>(
+    ctx: &seaography::async_graphql::dynamic::ResolverContext<'_>,
+    entity: &str,
+    action: OperationType,
+) where
+    A: ActiveModelTrait + ActiveModelBehavior + Send + 'static,
+    ModelOf<A>: IntoActiveModel<A> + Sync,
+{
+    let Some(serializer) = serializer_for::<A>(ctx) else {
+        return;
+    };
+    let Ok(buffer) = ctx.data::<SignalBuffer>() else {
+        return;
+    };
+    for row in buffer.drain_committed_models(entity) {
+        if let Some(row) = row.downcast_ref::<ModelOf<A>>() {
+            serializer.on_commit(action, row).await;
+        }
+    }
 }

@@ -11,17 +11,21 @@
 //! generated bundle sends the save hook only on create, so update/delete
 //! signals fire with `row: None` there. Served by this crate's hooked
 //! builders, the save hook runs per row on update and delete too, and
-//! signals carry the row on all three paths (`tests/signals.rs`).
-//! Hooked builders refresh captured rows after [`crate::WriteSetHook`]
-//! amendments, so handlers receive the row that is actually persisted.
-//! Builders discard captured rows on every abort path after capture, so a
-//! failed mutation cannot leak rows into a later mutation's drain within the
-//! same request.
+//! signals carry the row on all three paths.
+//! Hooked builders refresh captured rows after write-set amendments, so
+//! handlers receive the row that is actually persisted. Builders discard
+//! captured rows on every abort path after capture, so a failed mutation
+//! cannot leak rows into a later mutation's drain within the same request.
+//!
+//! Since CDN-4 the [`Signals`] hook set is internal machinery; the public
+//! post-commit observation surface is the serializer's
+//! [`crate::Serializer::on_commit`], whose delivery rides this module's
+//! [`SignalBuffer`] capture/drain (`tests/on_commit.rs`).
 //!
 //! Callers must attach a fresh `SignalBuffer` to each request —
 //! `Request::new(query).data(SignalBuffer::default())` — so concurrent
-//! requests cannot see each other's rows. Without one, signals still fire,
-//! payload-less.
+//! requests cannot see each other's rows. Without one, `on_commit()` does
+//! not fire (there is nowhere to carry the committed rows).
 
 use std::any::Any;
 use std::future::Future;
@@ -35,6 +39,7 @@ use seaography::{
 
 type CapturedRow = Arc<dyn Any + Send + Sync>;
 type CaptureFn = Arc<dyn Fn(&dyn Any) -> Option<CapturedRow> + Send + Sync>;
+#[allow(dead_code)]
 type HandlerFn = Arc<
     dyn for<'a> Fn(
             &ResolverContext<'a>,
@@ -45,7 +50,7 @@ type HandlerFn = Arc<
         + Sync,
 >;
 
-use crate::WriteSetRow;
+use crate::write_set_hooks::WriteSetRow;
 
 /// Per-request store carrying rows from the save hook to `entity_watch`.
 /// Attach one to each GraphQL request via `.data(SignalBuffer::default())`.
@@ -87,6 +92,20 @@ impl SignalBuffer {
             .lock()
             .expect("signal buffer poisoned")
             .retain(|row| row.entity != entity);
+    }
+
+    /// Capture one persisted model for post-commit
+    /// [`crate::Serializer::on_commit`] delivery. Model rows are already
+    /// post-amendment (captured after persistence), so their refresh hook
+    /// keeps them as captured.
+    pub(crate) fn capture_committed_model(&self, entity: &str, row: CapturedRow) {
+        self.capture(entity, row, Arc::new(|_| None));
+    }
+
+    /// Drain the entity's rows for post-commit
+    /// [`crate::Serializer::on_commit`] delivery.
+    pub(crate) fn drain_committed_models(&self, entity: &str) -> Vec<CapturedRow> {
+        self.drain(entity)
     }
 
     fn drain(&self, entity: &str) -> Vec<CapturedRow> {
@@ -131,19 +150,25 @@ pub(crate) async fn discard_captured_rows_on_error<T>(
     result
 }
 
+#[allow(dead_code)]
 struct Subscription {
     entity: String,
     capture: CaptureFn,
     handler: HandlerFn,
 }
 
-/// A hook set delivering post-commit signals. Register it inside
-/// [`crate::ComposedHooks`] like any other hook set.
+/// A hook set delivering post-commit signals. Since CDN-4 it is internal
+/// machinery: applications observe committed rows through the serializer's
+/// [`crate::Serializer::on_commit`], and this hook set is retained as the
+/// internal distribution target (dead-code allowed until an internal driver
+/// lands).
+#[allow(dead_code)]
 #[derive(Default)]
 pub struct Signals {
     subscriptions: Vec<Subscription>,
 }
 
+#[allow(dead_code)]
 impl Signals {
     /// Subscribe to post-mutation events for one entity. `A` is the
     /// entity's `ActiveModel`; on the create path the handler receives the

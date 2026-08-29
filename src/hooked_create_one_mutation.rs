@@ -26,8 +26,10 @@ use seaography::{
     OperationType, UserContext,
 };
 
-use crate::serializer::{serializer_for, DefaultCallState, DefaultCreate};
-use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
+use crate::serializer::{
+    capture_on_commit_row, deliver_on_commit, serializer_for, DefaultCallState, DefaultCreate,
+};
+use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 pub struct HookedCreateOneMutationBuilder {
     pub context: &'static BuilderContext,
@@ -118,7 +120,7 @@ impl HookedCreateOneMutationBuilder {
                             let mut write_set = [WriteSetRow::Create {
                                 active_model: &mut active_model,
                             }];
-                            if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                            if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
                                 &ctx,
                                 &object_name,
                                 OperationType::Create,
@@ -129,7 +131,7 @@ impl HookedCreateOneMutationBuilder {
                             {
                                 return Err(guard_error(
                                     reason,
-                                    "Write-set hook blocked the create.",
+                                    "Write-set rule blocked the create.",
                                 ));
                             }
 
@@ -178,6 +180,9 @@ impl HookedCreateOneMutationBuilder {
                                 }
                             }
 
+                            if persisted {
+                                capture_on_commit_row::<A>(&ctx, &object_name, &result);
+                            }
                             transaction.commit().await?;
                             Ok(result)
                         })
@@ -186,6 +191,7 @@ impl HookedCreateOneMutationBuilder {
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Create)
                         .await;
+                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Create).await;
 
                     Ok(Some(FieldValue::owned_any(result)))
                 })

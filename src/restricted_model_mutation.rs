@@ -193,6 +193,9 @@ pub fn register_restricted_model_mutation<T, A, H>(
                         }
                     };
 
+                    if let Some(model) = &result {
+                        crate::serializer::capture_on_commit_row::<A>(&ctx, &object_name, model);
+                    }
                     transaction.commit().await?;
                     Ok(result)
                 })
@@ -200,6 +203,7 @@ pub fn register_restricted_model_mutation<T, A, H>(
             if result.is_some() {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }
+            crate::serializer::deliver_on_commit::<A>(&ctx, &object_name, action).await;
             permit.committed();
 
             if returns_boolean {

@@ -30,8 +30,10 @@ use seaography::{
     FilterInputBuilder, GuardAction, OperationType, UserContext,
 };
 
-use crate::serializer::{serializer_for, DefaultCallState, DefaultUpdate};
-use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
+use crate::serializer::{
+    capture_on_commit_row, deliver_on_commit, serializer_for, DefaultCallState, DefaultUpdate,
+};
+use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 pub struct HookedUpdateMutationBuilder {
     pub context: &'static BuilderContext,
@@ -156,7 +158,7 @@ impl HookedUpdateMutationBuilder {
                                     active_model,
                                 })
                                 .collect();
-                            if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                            if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
                                 &ctx,
                                 &object_name,
                                 OperationType::Update,
@@ -167,7 +169,7 @@ impl HookedUpdateMutationBuilder {
                             {
                                 return Err(guard_error(
                                     reason,
-                                    "Write-set hook blocked the update.",
+                                    "Write-set rule blocked the update.",
                                 ));
                             }
                             drop(write_set);
@@ -179,7 +181,7 @@ impl HookedUpdateMutationBuilder {
                             // nor an escape hatch (`crate::serializer`).
                             let mut updated = Vec::with_capacity(writes.len());
                             for (old_model, row) in writes {
-                                updated.push(match serializer {
+                                let (result, persisted) = match serializer {
                                     Some(serializer) => {
                                         let state = DefaultCallState::default();
                                         let result = serializer
@@ -190,10 +192,14 @@ impl HookedUpdateMutationBuilder {
                                             )
                                             .await?;
                                         state.guard_forgotten_default(&object_name, "update")?;
-                                        result
+                                        (result, state.persisted())
                                     }
-                                    None => row.update(&transaction).await?,
-                                });
+                                    None => (row.update(&transaction).await?, true),
+                                };
+                                if persisted {
+                                    capture_on_commit_row::<A>(&ctx, &object_name, &result);
+                                }
+                                updated.push(result);
                             }
 
                             transaction.commit().await?;
@@ -204,6 +210,7 @@ impl HookedUpdateMutationBuilder {
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Update)
                         .await;
+                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Update).await;
 
                     Ok(Some(FieldValue::list(
                         updated.into_iter().map(FieldValue::owned_any),

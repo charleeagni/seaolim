@@ -5,13 +5,16 @@
 //! referents, writes several rows whose invariant only holds over the whole
 //! set. This module is the set-shaped sibling: application code selects and
 //! locks the rows, and seaolim owns the resolver, the transaction, the
-//! per-row save hooks, the set-level [`WriteSetHook`](crate::WriteSetHook)
-//! pass, persistence, the entity watch, and the returned list.
+//! per-row save hooks, the set-level rules pass (the entity serializer's
+//! [`Serializer::validate_list`](crate::Serializer::validate_list)),
+//! persistence, the entity watch, post-commit
+//! [`Serializer::on_commit`](crate::Serializer::on_commit) delivery, and the
+//! returned list.
 //!
-//! Cross-row amendment belongs in the write-set hook, not in `prepare`: the
-//! hook is the composed, entity-scoped seam an application reads to learn
-//! what rule governs a set. `prepare` answers only "which rows does this
-//! field write, in what order".
+//! Cross-row amendment belongs in the serializer's list-level `validate`,
+//! not in `prepare`: the serializer is the one entity-owned artifact an
+//! application reads to learn what rule governs a set. `prepare` answers
+//! only "which rows does this field write, in what order".
 //!
 //! The field returns a non-null list of the entity object by default.
 //! [`RestrictedMutationField::returns_boolean`] projects any non-empty write
@@ -33,7 +36,8 @@ use seaography::{
 use crate::restricted_model_mutation::{
     enforce_create_filter, run_save_hook, RestrictedMutationField, WritePermit,
 };
-use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
+use crate::serializer::{capture_on_commit_row, deliver_on_commit};
+use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 /// One member of a restricted write set.
 ///
@@ -166,7 +170,7 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
                     .iter_mut()
                     .map(ModelSetWrite::as_write_set_row)
                     .collect();
-                if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
                     &ctx,
                     &object_name,
                     action,
@@ -175,7 +179,7 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
                 )
                 .await
                 {
-                    return Err(guard_error(reason, "Write-set hook blocked the write."));
+                    return Err(guard_error(reason, "Write-set rule blocked the write."));
                 }
                 drop(write_set);
 
@@ -205,6 +209,11 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
                             rows.push(model);
                         }
                     }
+                    capture_on_commit_row::<A>(
+                        &ctx,
+                        &object_name,
+                        rows.last().expect("row was just pushed"),
+                    );
                 }
 
                 transaction.commit().await?;
@@ -214,6 +223,7 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
             if !rows.is_empty() {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }
+            deliver_on_commit::<A>(&ctx, &object_name, action).await;
             permit.committed();
 
             if returns_boolean {

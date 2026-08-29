@@ -1,7 +1,7 @@
 # Upstream draft: MultiLifecycleHooks drops before_active_model_save
 
 Target: SeaQL/seaography. Status: draft, not yet filed. Reproduction lives
-in this repo at `tests/hook_forwarding.rs`
+in this repo at `src/composed_hooks.rs` (unit tests)
 (`upstream_multi_hooks_silently_drop_the_save_hook`).
 
 ## Issue text

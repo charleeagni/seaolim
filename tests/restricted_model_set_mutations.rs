@@ -1,7 +1,8 @@
 //! A restricted set mutation keeps a flattened field while the library owns
 //! the resolver, the transaction, and persistence. The cross-row rule lives
-//! in an entity-scoped write-set hook that amends siblings before any row is
-//! written; a block rolls the whole set back.
+//! in the entity serializer's list-level `validate` (`validate_list`), which
+//! amends siblings before any row is written; a rejection rolls the whole
+//! set back.
 
 mod common;
 
@@ -15,12 +16,11 @@ use seaography::{
         dynamic::{InputValue, ResolverContext, TypeRef},
         Request, Result,
     },
-    Builder, BuilderContext, GuardAction, LifecycleHooks, OperationType,
+    Builder, BuilderContext, OperationType,
 };
 use seaolim::{
-    register_restricted_model_set_mutation, ComposedHooks, ComposedWriteSetHooks, ModelSetWrite,
-    PreparedModelSet, RestrictedModelSetMutation, RestrictedMutationField, WriteSetHook,
-    WriteSetRow,
+    register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
+    RestrictedModelSetMutation, RestrictedMutationField, Serializer, Serializers, WriteSetEntry,
 };
 
 /// Selects the parent's rows in the requested order. Ordering the set is a
@@ -95,56 +95,46 @@ impl RestrictedModelSetMutation<write_rows::Entity, write_rows::ActiveModel> for
 }
 
 /// The cross-row rule: a row's revision is its position in the complete set.
-/// No per-row hook can state this, because no row knows its own index.
+/// No per-row slot can state this, because no row knows its own index.
 struct RevisionIsPosition;
 
 #[sea_orm::prelude::async_trait::async_trait]
-impl WriteSetHook for RevisionIsPosition {
-    async fn before_write_set(
+impl Serializer<write_rows::ActiveModel> for RevisionIsPosition {
+    async fn validate_list(
         &self,
-        _ctx: &ResolverContext,
-        _entity: &str,
-        _action: OperationType,
         _transaction: &DatabaseTransaction,
-        rows: &mut [WriteSetRow<'_>],
-    ) -> GuardAction {
-        for (position, row) in rows.iter_mut().enumerate() {
-            let Some(active_model) = row.active_model_mut::<write_rows::ActiveModel>() else {
-                return GuardAction::Block(Some("unexpected entity in write set".to_owned()));
-            };
-            active_model.revision = Set(position as i32);
+        write_set: &mut [WriteSetEntry<'_, write_rows::ActiveModel>],
+    ) -> Result<(), String> {
+        for (position, entry) in write_set.iter_mut().enumerate() {
+            if let WriteSetEntry::Update { row, .. } = entry {
+                row.revision = Set(position as i32);
+            }
         }
-        GuardAction::Allow
+        Ok(())
     }
 }
 
 struct RejectEveryReorder;
 
 #[sea_orm::prelude::async_trait::async_trait]
-impl WriteSetHook for RejectEveryReorder {
-    async fn before_write_set(
+impl Serializer<write_rows::ActiveModel> for RejectEveryReorder {
+    async fn validate_list(
         &self,
-        _ctx: &ResolverContext,
-        _entity: &str,
-        _action: OperationType,
         _transaction: &DatabaseTransaction,
-        _rows: &mut [WriteSetRow<'_>],
-    ) -> GuardAction {
-        GuardAction::Block(Some("reorder refused".to_owned()))
+        _write_set: &mut [WriteSetEntry<'_, write_rows::ActiveModel>],
+    ) -> Result<(), String> {
+        Err("reorder refused".to_owned())
     }
 }
 
 async fn schema_with(
-    hooks: ComposedWriteSetHooks,
+    serializers: Serializers,
 ) -> (
     seaography::async_graphql::dynamic::Schema,
     sea_orm::DatabaseConnection,
 ) {
-    static CONTEXT: std::sync::LazyLock<BuilderContext> = std::sync::LazyLock::new(|| {
-        let mut context = BuilderContext::default();
-        context.hooks = LifecycleHooks::new(ComposedHooks::default());
-        context
-    });
+    static CONTEXT: std::sync::LazyLock<BuilderContext> =
+        std::sync::LazyLock::new(BuilderContext::default);
     let database = common::database_with_write_rows().await;
     for (id, revision) in [(1, 9), (2, 9), (3, 9)] {
         write_rows::ActiveModel {
@@ -186,7 +176,7 @@ async fn schema_with(
     let schema = builder
         .schema_builder()
         .data(database.clone())
-        .data(hooks)
+        .data(serializers)
         .finish()
         .expect("build restricted set schema");
     (schema, database)
@@ -196,9 +186,9 @@ const REORDER: &str =
     r#"mutation { reorder_children(parent_id: 1, ordered_ids: [3, 1, 2]) { id revision } }"#;
 
 #[tokio::test]
-async fn set_hook_amends_siblings_and_the_field_keeps_its_flat_shape() {
+async fn list_validate_amends_siblings_and_the_field_keeps_its_flat_shape() {
     let (schema, database) = schema_with(
-        ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(RevisionIsPosition),
+        Serializers::default().register::<write_rows::ActiveModel, _>(RevisionIsPosition),
     )
     .await;
 
@@ -226,7 +216,7 @@ async fn set_hook_amends_siblings_and_the_field_keeps_its_flat_shape() {
 
 #[tokio::test]
 async fn a_set_delete_can_preserve_a_boolean_success_contract() {
-    let (schema, database) = schema_with(ComposedWriteSetHooks::default()).await;
+    let (schema, database) = schema_with(Serializers::default()).await;
 
     assert!(schema
         .sdl()
@@ -246,9 +236,9 @@ async fn a_set_delete_can_preserve_a_boolean_success_contract() {
 }
 
 #[tokio::test]
-async fn a_blocking_set_hook_rolls_the_whole_set_back() {
+async fn a_rejecting_list_validate_rolls_the_whole_set_back() {
     let (schema, database) = schema_with(
-        ComposedWriteSetHooks::default().add_for::<write_rows::Entity>(RejectEveryReorder),
+        Serializers::default().register::<write_rows::ActiveModel, _>(RejectEveryReorder),
     )
     .await;
 
@@ -264,27 +254,24 @@ async fn a_blocking_set_hook_rolls_the_whole_set_back() {
 }
 
 #[tokio::test]
-async fn a_rule_registered_for_another_entity_never_sees_this_write_set() {
+async fn a_serializer_registered_for_another_entity_never_sees_this_write_set() {
     struct FailIfCalled;
 
     #[sea_orm::prelude::async_trait::async_trait]
-    impl WriteSetHook for FailIfCalled {
-        async fn before_write_set(
+    impl Serializer<probes::ActiveModel> for FailIfCalled {
+        async fn validate_list(
             &self,
-            _ctx: &ResolverContext,
-            _entity: &str,
-            _action: OperationType,
             _transaction: &DatabaseTransaction,
-            _rows: &mut [WriteSetRow<'_>],
-        ) -> GuardAction {
-            GuardAction::Block(Some("foreign rule ran".to_owned()))
+            _write_set: &mut [WriteSetEntry<'_, probes::ActiveModel>],
+        ) -> Result<(), String> {
+            Err("foreign rule ran".to_owned())
         }
     }
 
     let (schema, _database) = schema_with(
-        ComposedWriteSetHooks::default()
-            .add_for::<probes::Entity>(FailIfCalled)
-            .add_for::<write_rows::Entity>(RevisionIsPosition),
+        Serializers::default()
+            .register::<probes::ActiveModel, _>(FailIfCalled)
+            .register::<write_rows::ActiveModel, _>(RevisionIsPosition),
     )
     .await;
 

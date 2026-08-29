@@ -30,7 +30,8 @@ use seaography::{
     OperationType, UserContext,
 };
 
-use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
+use crate::serializer::{capture_on_commit_row, deliver_on_commit, serializer_for};
+use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 pub struct HookedDeleteMutationBuilder {
     pub context: &'static BuilderContext,
@@ -88,6 +89,7 @@ impl HookedDeleteMutationBuilder {
                     // here to commit must discard them (`crate::signals`).
                     let rows_affected =
                         crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                            let serializer = serializer_for::<A>(&ctx);
                             let mut writes = Vec::with_capacity(models.len());
                             for model in models {
                                 let mut row: A = model.clone().into_active_model();
@@ -102,6 +104,15 @@ impl HookedDeleteMutationBuilder {
                                         "Save hook blocked the delete.",
                                     ));
                                 }
+                                if let Some(serializer) = serializer {
+                                    if let Err(reason) = serializer.validate(&mut row, Some(&model))
+                                    {
+                                        return Err(guard_error(
+                                            Some(reason),
+                                            "Rejected by the serializer's validate().",
+                                        ));
+                                    }
+                                }
                                 writes.push((model, row));
                             }
 
@@ -112,7 +123,7 @@ impl HookedDeleteMutationBuilder {
                                     active_model,
                                 })
                                 .collect();
-                            if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
+                            if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
                                 &ctx,
                                 &object_name,
                                 OperationType::Delete,
@@ -123,14 +134,15 @@ impl HookedDeleteMutationBuilder {
                             {
                                 return Err(guard_error(
                                     reason,
-                                    "Write-set hook blocked the delete.",
+                                    "Write-set rule blocked the delete.",
                                 ));
                             }
                             drop(write_set);
 
                             let mut rows_affected: u64 = 0;
-                            for (_, row) in writes {
+                            for (model, row) in writes {
                                 rows_affected += row.delete(&transaction).await?.rows_affected;
+                                capture_on_commit_row::<A>(&ctx, &object_name, &model);
                             }
 
                             transaction.commit().await?;
@@ -141,6 +153,7 @@ impl HookedDeleteMutationBuilder {
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Delete)
                         .await;
+                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Delete).await;
 
                     Ok(Some(async_graphql::Value::from(rows_affected)))
                 })

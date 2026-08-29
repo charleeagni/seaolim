@@ -4,31 +4,34 @@
 //! creates, row-less post-save events, and row hooks that cannot inspect a
 //! complete mutation write set. Each gap becomes one call here.
 //!
-//! - [`ComposedHooks`] composes hook sets and forwards all five lifecycle
-//!   methods. Upstream's `MultiLifecycleHooks` forwards four.
+//! - [`Serializer`] is the DRF-verbatim per-entity object owning the
+//!   entity's whole data contract: per-row `validate()`, persistence owners
+//!   `create()`/`update()` wrapping a callable default, list-level
+//!   `validate_list()` over the complete write set, and post-commit
+//!   `on_commit()`. It is the only public way to declare data rules; the
+//!   old declaration sites (`ComposedHooks`, `ComposedWriteSetHooks`,
+//!   `WriteSetHook`, `Signals`) are internal machinery the serializer
+//!   compiles down to. Callers attach a fresh [`SignalBuffer`] per request
+//!   for `on_commit()` delivery.
 //! - [`register_generated_mutations`] publishes a chosen subset of the
 //!   generated mutation bundle.
 //! - [`register_hooked_create_one`], [`register_hooked_update`], and
-//!   [`register_hooked_delete`] are SDL-identical replacements that run
-//!   `before_active_model_save` per row and enforce `entity_filter` on
+//!   [`register_hooked_delete`] are SDL-identical replacements that drive
+//!   each write through the entity's registered serializer, run
+//!   `before_active_model_save` per row, and enforce `entity_filter` on
 //!   create.
-//! - [`Serializer`] is the DRF-verbatim per-entity object owning validate
-//!   and persistence (create/update wrap a callable default); the hooked
-//!   builders drive writes through the entity's registered serializer.
-//! - [`Signals`] delivers post-commit events carrying the affected row.
-//! - [`WriteSetHook`] inspects or amends all rows in one mutation before
-//!   persistence. [`ComposedWriteSetHooks`] composes those rules.
 //! - [`register_restricted_model_mutation`] and
 //!   [`register_restricted_model_set_mutation`] keep an existing flattened
-//!   field while handing its resolver, transaction, hooks, and persistence
-//!   to the library — one row and a complete row set respectively.
+//!   field while handing its resolver, transaction, serializer slots, and
+//!   persistence to the library — one row and a complete row set
+//!   respectively.
 //!
 //! The README explains each trap with before/after code. The tests double
 //! as usage examples. `docs/seaography-drf-parity.md` records what stock
 //! Seaography did at the pinned version; ADR 0001 records why this is a
 //! library and not a fork.
 
-pub mod composed_hooks;
+mod composed_hooks;
 pub mod generated_mutations;
 pub mod hooked_create_one_mutation;
 pub mod hooked_delete_mutation;
@@ -36,10 +39,9 @@ pub mod hooked_update_mutation;
 pub mod restricted_model_mutation;
 pub mod restricted_model_set_mutation;
 pub mod serializer;
-pub mod signals;
-pub mod write_set_hooks;
+mod signals;
+mod write_set_hooks;
 
-pub use composed_hooks::ComposedHooks;
 pub use generated_mutations::{register_generated_mutations, GeneratedMutations};
 pub use hooked_create_one_mutation::register_hooked_create_one;
 pub use hooked_delete_mutation::register_hooked_delete;
@@ -52,6 +54,7 @@ pub use restricted_model_set_mutation::{
     register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
     RestrictedModelSetMutation,
 };
-pub use serializer::{DefaultCreate, DefaultUpdate, Serializer, Serializers};
-pub use signals::{SignalBuffer, Signals};
-pub use write_set_hooks::{ComposedWriteSetHooks, WriteSetHook, WriteSetRow};
+pub use serializer::{
+    DefaultCreate, DefaultUpdate, Serializer, Serializers, WriteSetEntry,
+};
+pub use signals::SignalBuffer;

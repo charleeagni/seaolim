@@ -1,6 +1,8 @@
-//! Signals deliver the saved row on create — and, when the hooked builders
-//! serve update/delete, on those paths too (the row as written for update,
-//! the row about to die for delete).
+//! The serializer's `on_commit()` observes committed rows: it fires after
+//! the mutation's transaction commits, once per affected row, carrying the
+//! row as persisted (post-amendment; for delete, the row that died) — and
+//! never for an aborted mutation. Callers attach a fresh [`SignalBuffer`]
+//! per request; delivery rides that buffer's capture/drain machinery.
 
 mod common;
 
@@ -8,8 +10,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use common::probes;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue, ColumnTrait, Condition, DatabaseConnection, DatabaseTransaction,
-    EntityTrait, Set,
+    ActiveModelTrait, ActiveValue::Set, ColumnTrait, Condition, DatabaseConnection,
+    DatabaseTransaction, EntityTrait,
 };
 use seaography::{
     async_graphql::{
@@ -17,63 +19,51 @@ use seaography::{
         extensions::{Extension, ExtensionContext, ExtensionFactory, NextResolve, ResolveInfo},
         Request, ServerResult, Value,
     },
-    Builder, BuilderContext, GuardAction, LifecycleHooks, LifecycleHooksInterface, OperationType,
+    Builder, BuilderContext, LifecycleHooks, LifecycleHooksInterface, OperationType,
 };
 
 use seaolim::{
     register_hooked_create_one, register_hooked_delete, register_hooked_update,
-    register_restricted_model_mutation, string_argument, ComposedHooks, ComposedWriteSetHooks,
-    ModelWrite, PreparedModelWrite, RestrictedModelMutation, RestrictedMutationField, SignalBuffer,
-    Signals, WriteSetHook, WriteSetRow,
+    register_restricted_model_mutation, string_argument, ModelWrite, PreparedModelWrite,
+    RestrictedModelMutation, RestrictedMutationField, Serializer, Serializers, SignalBuffer,
+    WriteSetEntry,
 };
 
-type SeenEvents = Arc<Mutex<Vec<(OperationType, Option<String>)>>>;
+type SeenEvents = Arc<Mutex<Vec<(OperationType, String)>>>;
 
-static SEEN: LazyLock<SeenEvents> = LazyLock::new(SeenEvents::default);
-
-#[allow(clippy::field_reassign_with_default)]
-static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(|| {
-    let seen = SEEN.clone();
-    let signals =
-        Signals::default().on("Probes", move |action, row: Option<probes::ActiveModel>| {
-            let seen = seen.clone();
-            async move {
-                let value = row.and_then(|row| match row.value {
-                    ActiveValue::Set(value) | ActiveValue::Unchanged(value) => Some(value),
-                    _ => None,
-                });
-                seen.lock().expect("events poisoned").push((action, value));
-            }
-        });
-    let mut context = BuilderContext::default();
-    context.hooks = LifecycleHooks::new(ComposedHooks::default().add(signals));
-    context
-});
-
-struct AmendSignalPayload;
+/// The probes serializer: one cross-row amendment plus a post-commit
+/// observer delivering into the test's sink.
+struct ProbesSerializer {
+    seen: SeenEvents,
+}
 
 #[sea_orm::prelude::async_trait::async_trait]
-impl WriteSetHook for AmendSignalPayload {
-    async fn before_write_set(
+impl Serializer<probes::ActiveModel> for ProbesSerializer {
+    async fn validate_list(
         &self,
-        _ctx: &ResolverContext,
-        _entity: &str,
-        action: OperationType,
         _transaction: &DatabaseTransaction,
-        rows: &mut [WriteSetRow<'_>],
-    ) -> GuardAction {
-        if action == OperationType::Update {
-            for row in rows {
-                if let Some(active) = row.active_model_mut::<probes::ActiveModel>() {
-                    if matches!(&active.value, ActiveValue::Set(value) if value == "before-set-hook")
-                    {
-                        active.value = Set("after-set-hook".to_owned());
-                    }
+        write_set: &mut [WriteSetEntry<'_, probes::ActiveModel>],
+    ) -> Result<(), String> {
+        for entry in write_set {
+            if let WriteSetEntry::Update { row, .. } = entry {
+                if matches!(&row.value, Set(value) if value == "before-set-rule") {
+                    row.value = Set("after-set-rule".to_owned());
                 }
             }
         }
-        GuardAction::Allow
+        Ok(())
     }
+
+    async fn on_commit(&self, action: OperationType, row: &probes::Model) {
+        self.seen
+            .lock()
+            .expect("events poisoned")
+            .push((action, row.value.clone()));
+    }
+}
+
+fn probes_serializers(seen: SeenEvents) -> Serializers {
+    Serializers::default().register::<probes::ActiveModel, _>(ProbesSerializer { seen })
 }
 
 fn request(query: &str) -> Request {
@@ -81,7 +71,9 @@ fn request(query: &str) -> Request {
 }
 
 #[tokio::test]
-async fn signals_carry_the_row_on_create_update_and_delete() {
+async fn on_commit_carries_the_persisted_row_on_create_update_and_delete() {
+    static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
+    let seen = SeenEvents::default();
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
@@ -91,35 +83,36 @@ async fn signals_carry_the_row_on_create_update_and_delete() {
     let schema = builder
         .schema_builder()
         .data(database)
-        .data(ComposedWriteSetHooks::default().add_for::<probes::Entity>(AmendSignalPayload))
+        .data(probes_serializers(seen.clone()))
         .finish()
-        .expect("build signals schema");
+        .expect("build on-commit schema");
 
     for mutation in [
         r#"mutation { probesCreateOne(data: { value: "hello" }) { id } }"#,
         r#"mutation { probesUpdate(data: { value: "renamed" }, filter: { id: { eq: 1 } }) { id } }"#,
-        r#"mutation { probesUpdate(data: { value: "before-set-hook" }, filter: { id: { eq: 1 } }) { id } }"#,
+        r#"mutation { probesUpdate(data: { value: "before-set-rule" }, filter: { id: { eq: 1 } }) { id } }"#,
         r#"mutation { probesDelete(filter: { id: { eq: 1 } }) }"#,
     ] {
         let response = schema.execute(request(mutation)).await;
         assert!(response.errors.is_empty(), "{:?}", response.errors);
     }
 
-    let seen = SEEN.lock().expect("events poisoned").clone();
+    let seen = seen.lock().expect("events poisoned").clone();
     assert_eq!(
         seen,
         vec![
-            (OperationType::Create, Some("hello".to_owned())),
-            (OperationType::Update, Some("renamed".to_owned())),
-            (OperationType::Update, Some("after-set-hook".to_owned())),
-            (OperationType::Delete, Some("after-set-hook".to_owned())),
-        ]
+            (OperationType::Create, "hello".to_owned()),
+            (OperationType::Update, "renamed".to_owned()),
+            (OperationType::Update, "after-set-rule".to_owned()),
+            (OperationType::Delete, "after-set-rule".to_owned()),
+        ],
+        "each slot must observe the row as persisted, post-amendment"
     );
 }
 
 /// Rejects created rows whose value is "out-of-scope" through the
-/// `entity_filter(Create)` re-select — an abort that fires after the save
-/// hook has already captured the row into the [`SignalBuffer`].
+/// `entity_filter(Create)` re-select — an abort that fires after the row
+/// has already been captured for `on_commit` delivery.
 struct RejectOutOfScopeCreates;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -135,31 +128,10 @@ impl LifecycleHooksInterface for RejectOutOfScopeCreates {
     }
 }
 
-/// Signals context delivering into a per-request sink, so tests sharing this
-/// static context cannot see each other's events.
 #[allow(clippy::field_reassign_with_default)]
 static SCOPED_CONTEXT: LazyLock<BuilderContext> = LazyLock::new(|| {
-    let signals = Signals::default().on_with_context(
-        "Probes",
-        |ctx, action, row: Option<probes::ActiveModel>| {
-            let sink = ctx.data::<SeenEvents>().ok().cloned();
-            async move {
-                let value = row.and_then(|row| match row.value {
-                    ActiveValue::Set(value) | ActiveValue::Unchanged(value) => Some(value),
-                    _ => None,
-                });
-                if let Some(sink) = sink {
-                    sink.lock().expect("events poisoned").push((action, value));
-                }
-            }
-        },
-    );
     let mut context = BuilderContext::default();
-    context.hooks = LifecycleHooks::new(
-        ComposedHooks::default()
-            .add(signals)
-            .add(RejectOutOfScopeCreates),
-    );
+    context.hooks = LifecycleHooks::new(RejectOutOfScopeCreates);
     context
 });
 
@@ -190,7 +162,7 @@ impl RestrictedModelMutation<probes::Entity, probes::ActiveModel> for CreateProb
 /// mutation fields still execute. async-graphql's dynamic executor fails the
 /// whole request on the first field error, which would end the request
 /// before a stale buffered row could surface; error-masking extensions like
-/// this one are the request shape under which the phantom signal manifests.
+/// this one are the request shape under which a phantom delivery manifests.
 struct ContainCreateProbeErrors;
 
 impl ExtensionFactory for ContainCreateProbeErrors {
@@ -217,7 +189,7 @@ impl Extension for ContainCreateProbeErrorsExtension {
     }
 }
 
-fn scoped_schema(database: DatabaseConnection) -> Schema {
+fn scoped_schema(database: DatabaseConnection, seen: SeenEvents) -> Schema {
     let mut builder = Builder::new(&SCOPED_CONTEXT, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
     register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
@@ -232,13 +204,14 @@ fn scoped_schema(database: DatabaseConnection) -> Schema {
     builder
         .schema_builder()
         .data(database)
+        .data(probes_serializers(seen))
         .extension(ContainCreateProbeErrors)
         .finish()
-        .expect("build scoped signals schema")
+        .expect("build scoped on-commit schema")
 }
 
 #[tokio::test]
-async fn aborted_mutation_leaves_no_phantom_signal_for_the_next_in_the_same_request() {
+async fn aborted_mutation_never_reaches_on_commit_even_within_the_same_request() {
     let database = common::database_with_probes().await;
     probes::ActiveModel {
         value: Set("seed".to_owned()),
@@ -247,18 +220,17 @@ async fn aborted_mutation_leaves_no_phantom_signal_for_the_next_in_the_same_requ
     .insert(&database)
     .await
     .expect("seed probe row");
-    let schema = scoped_schema(database.clone());
-
     let seen = SeenEvents::default();
-    let request = Request::new(
-        r#"mutation {
-            first: create_probe(value: "out-of-scope") { id }
-            second: probesUpdate(data: { value: "renamed" }, filter: { id: { eq: 1 } }) { id }
-        }"#,
-    )
-    .data(SignalBuffer::default())
-    .data(seen.clone());
-    let response = schema.execute(request).await;
+    let schema = scoped_schema(database.clone(), seen.clone());
+
+    let response = schema
+        .execute(request(
+            r#"mutation {
+                first: create_probe(value: "out-of-scope") { id }
+                second: probesUpdate(data: { value: "renamed" }, filter: { id: { eq: 1 } }) { id }
+            }"#,
+        ))
+        .await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
 
     let rows = probes::Entity::find()
@@ -270,33 +242,47 @@ async fn aborted_mutation_leaves_no_phantom_signal_for_the_next_in_the_same_requ
     let seen = seen.lock().expect("events poisoned").clone();
     assert_eq!(
         seen,
-        vec![(OperationType::Update, Some("renamed".to_owned()))],
-        "the aborted create's captured row must not surface as an update signal"
+        vec![(OperationType::Update, "renamed".to_owned())],
+        "the aborted create's captured row must not surface through on_commit"
     );
 }
 
 #[tokio::test]
-async fn two_successful_mutations_in_one_request_deliver_two_labeled_signals() {
-    let schema = scoped_schema(common::database_with_probes().await);
-
+async fn two_successful_mutations_in_one_request_deliver_two_labeled_observations() {
     let seen = SeenEvents::default();
-    let request = Request::new(
-        r#"mutation {
-            first: probesCreateOne(data: { value: "first-write" }) { id }
-            second: probesUpdate(data: { value: "second-write" }, filter: { id: { eq: 1 } }) { id }
-        }"#,
-    )
-    .data(SignalBuffer::default())
-    .data(seen.clone());
-    let response = schema.execute(request).await;
+    let schema = scoped_schema(common::database_with_probes().await, seen.clone());
+
+    let response = schema
+        .execute(request(
+            r#"mutation {
+                first: probesCreateOne(data: { value: "first-write" }) { id }
+                second: probesUpdate(data: { value: "second-write" }, filter: { id: { eq: 1 } }) { id }
+            }"#,
+        ))
+        .await;
 
     assert!(response.errors.is_empty(), "{:?}", response.errors);
     let seen = seen.lock().expect("events poisoned").clone();
     assert_eq!(
         seen,
         vec![
-            (OperationType::Create, Some("first-write".to_owned())),
-            (OperationType::Update, Some("second-write".to_owned())),
+            (OperationType::Create, "first-write".to_owned()),
+            (OperationType::Update, "second-write".to_owned()),
         ]
+    );
+}
+
+#[tokio::test]
+async fn restricted_create_delivers_on_commit_with_the_persisted_row() {
+    let seen = SeenEvents::default();
+    let schema = scoped_schema(common::database_with_probes().await, seen.clone());
+
+    let response = schema
+        .execute(request(r#"mutation { create_probe(value: "kept") { value } }"#))
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        seen.lock().expect("events poisoned").clone(),
+        vec![(OperationType::Create, "kept".to_owned())]
     );
 }

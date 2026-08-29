@@ -6,11 +6,23 @@
 //! adds a seaolim-owned hook over the complete write set. Hook code runs
 //! inside the builders' open transaction after every row save hook and
 //! before any row is persisted.
+//!
+//! Since CDN-4 this module is internal machinery: applications author
+//! cross-row rules on the entity's serializer
+//! ([`crate::Serializer::validate_list`]), and the builders distribute that
+//! slot through this write-set pass. `WriteSetHook` and
+//! `ComposedWriteSetHooks` are no longer public API and cannot be attached
+//! as request data from outside the crate.
 
 use std::any::{Any, TypeId};
 
-use sea_orm::{entity::prelude::async_trait, DatabaseTransaction, EntityTrait};
+use sea_orm::{
+    entity::prelude::async_trait, ActiveModelBehavior, ActiveModelTrait, DatabaseTransaction,
+    EntityTrait, IntoActiveModel,
+};
 use seaography::{async_graphql::dynamic::ResolverContext, GuardAction, OperationType};
+
+use crate::serializer::{serializer_for, WriteSetEntry};
 
 /// One row in a mutation's write set.
 ///
@@ -31,6 +43,7 @@ pub enum WriteSetRow<'a> {
     },
 }
 
+#[allow(dead_code)] // retained for internal write-set hook authors
 impl WriteSetRow<'_> {
     /// Downcast the ActiveModel that the builder will persist or delete.
     pub fn active_model_mut<A: 'static>(&mut self) -> Option<&mut A> {
@@ -56,6 +69,34 @@ impl WriteSetRow<'_> {
             Self::Update { old_model, .. } | Self::Delete { old_model, .. } => {
                 old_model.downcast_ref()
             }
+        }
+    }
+
+    /// View this erased row as a typed [`WriteSetEntry`] for the entity's
+    /// serializer. `None` when the row belongs to another entity.
+    fn as_entry<A>(&mut self) -> Option<WriteSetEntry<'_, A>>
+    where
+        A: ActiveModelTrait + 'static,
+        <<A as ActiveModelTrait>::Entity as EntityTrait>::Model: 'static,
+    {
+        match self {
+            Self::Create { active_model } => Some(WriteSetEntry::Create {
+                row: active_model.downcast_mut()?,
+            }),
+            Self::Update {
+                old_model,
+                active_model,
+            } => Some(WriteSetEntry::Update {
+                old_row: old_model.downcast_ref()?,
+                row: active_model.downcast_mut()?,
+            }),
+            Self::Delete {
+                old_model,
+                active_model,
+            } => Some(WriteSetEntry::Delete {
+                old_row: old_model.downcast_ref()?,
+                row: active_model.downcast_mut()?,
+            }),
         }
     }
 }
@@ -93,6 +134,7 @@ struct ScopedWriteSetHook {
 }
 
 impl ComposedWriteSetHooks {
+    #[allow(dead_code)] // retained internal distribution target (CDN-4)
     pub fn add_for<T: EntityTrait + 'static>(mut self, hook: impl WriteSetHook + 'static) -> Self {
         self.hooks.push(ScopedWriteSetHook {
             entity: TypeId::of::<T>(),
@@ -126,17 +168,41 @@ impl ComposedWriteSetHooks {
     }
 }
 
-pub(crate) async fn run_write_set_hooks<T: EntityTrait + 'static>(
+/// Run the set-level rules for one mutation: the internal composed
+/// write-set hooks (when any are attached as request data by crate code),
+/// then the entity serializer's list-level
+/// [`crate::Serializer::validate_list`] — the public authoring surface that
+/// compiles down to this machinery.
+pub(crate) async fn run_write_set_rules<T, A>(
     ctx: &ResolverContext<'_>,
     entity: &str,
     action: OperationType,
     transaction: &DatabaseTransaction,
     rows: &mut [WriteSetRow<'_>],
-) -> GuardAction {
-    let Some(hooks) = ctx.data_opt::<ComposedWriteSetHooks>() else {
-        return GuardAction::Allow;
+) -> GuardAction
+where
+    T: EntityTrait + 'static,
+    <T as EntityTrait>::Model: Sync + IntoActiveModel<A>,
+    A: ActiveModelTrait<Entity = T> + ActiveModelBehavior + Send + 'static,
+{
+    let result = match ctx.data_opt::<ComposedWriteSetHooks>() {
+        Some(hooks) => hooks.run::<T>(ctx, entity, action, transaction, rows).await,
+        None => GuardAction::Allow,
     };
-    let result = hooks.run::<T>(ctx, entity, action, transaction, rows).await;
+    let result = match result {
+        GuardAction::Allow => match serializer_for::<A>(ctx) {
+            Some(serializer) => {
+                let mut write_set: Vec<WriteSetEntry<'_, A>> =
+                    rows.iter_mut().filter_map(WriteSetRow::as_entry).collect();
+                match serializer.validate_list(transaction, &mut write_set).await {
+                    Ok(()) => GuardAction::Allow,
+                    Err(reason) => GuardAction::Block(Some(reason)),
+                }
+            }
+            None => GuardAction::Allow,
+        },
+        blocked => blocked,
+    };
     match result {
         GuardAction::Allow => {
             crate::signals::refresh_write_set_rows(ctx, entity, rows);
