@@ -6,6 +6,118 @@ Most code in the projects that use it is written by coding agents, and base Seao
 
 It depends on the stock crates.io release (`2.0.0-rc.9`, pinned), calls only public APIs, and adds no schema shapes of its own. A test asserts the generated SDL is byte-identical with and without it.
 
+## One serializer per entity
+
+CDN-4 gives each entity one `Serializer` implementation that owns its write
+contract. Row validation, persistence overrides, cross-row rules, and
+post-commit observation now live together instead of being registered through
+separate hook composers.
+
+| Slot | When it runs | What belongs there |
+| --- | --- | --- |
+| `validate()` | Once per proposed row, before persistence | Reject or normalize one create, update, or delete |
+| `create()` / `update()` | Once per saved row, inside the transaction | Run code around seaolim's callable default persistence |
+| `validate_list()` | Once per mutation, before any row is persisted | Inspect or amend the complete write set and query through the open transaction |
+| `on_commit()` | Once per affected row, after commit | Observe the persisted row without being able to veto the write |
+
+Implement only the slots the entity needs. The defaults accept the row and use
+seaolim's normal persistence path.
+
+```rust
+struct NotesSerializer;
+
+#[sea_orm::prelude::async_trait::async_trait]
+impl Serializer<notes::ActiveModel> for NotesSerializer {
+    fn validate(
+        &self,
+        row: &mut notes::ActiveModel,
+        old_row: Option<&notes::Model>,
+    ) -> Result<(), String> {
+        // Reject or normalize this proposed row. `old_row` is present for
+        // update and delete.
+        Ok(())
+    }
+
+    async fn create(
+        &self,
+        mut row: notes::ActiveModel,
+        default_create: DefaultCreate<'_, notes::ActiveModel>,
+    ) -> async_graphql::Result<notes::Model> {
+        // Work before the call is pre-save. The returned model includes
+        // database-assigned values and is still inside the transaction.
+        row.stamp = Set(Some("created-by-serializer".to_owned()));
+        let saved = default_create.call(row).await?;
+        Ok(saved)
+    }
+
+    async fn validate_list(
+        &self,
+        transaction: &DatabaseTransaction,
+        write_set: &mut [WriteSetEntry<'_, notes::ActiveModel>],
+    ) -> Result<(), String> {
+        // Read siblings through `transaction`, then inspect or amend every
+        // row. Returning Err rejects the whole write set.
+        Ok(())
+    }
+
+    async fn on_commit(&self, action: OperationType, row: &notes::Model) {
+        // External notifications belong here, after the commit succeeded.
+    }
+}
+```
+
+Register the serializer once as schema data. Registering it does not change
+the GraphQL schema.
+
+```rust
+let serializers = Serializers::default()
+    .register::<notes::ActiveModel, _>(NotesSerializer);
+
+let schema = builder
+    .schema_builder()
+    .data(database)
+    .data(serializers)
+    .finish()?;
+```
+
+The write order is fixed:
+
+```text
+guards and filters
+→ per row: validate()
+→ once: validate_list()
+→ per row: create()/update() around the callable default
+           (delete persistence stays with the builder)
+→ commit
+→ per row: on_commit()
+```
+
+An overridden `create()` or `update()` must call its default or explicitly
+call `declare_persisted()` or `skip_persistence()`. Returning success without
+one of those outcomes fails the mutation and rolls the transaction back. This
+makes DRF's easy-to-miss forgotten-`super()` bug loud.
+
+`on_commit()` delivery needs a fresh `SignalBuffer` on every request:
+
+```rust
+schema
+    .execute(Request::new(query).data(SignalBuffer::default()))
+    .await;
+```
+
+CDN-4 also closes the old public declaration sites. Existing applications
+move rules as follows:
+
+| Before CDN-4 | CDN-4 home |
+| --- | --- |
+| Save-time normalization or rejection in `before_active_model_save` | `validate()`, or `create()` / `update()` when the code must surround persistence |
+| `WriteSetHook` registered through `ComposedWriteSetHooks` | `validate_list()` |
+| `Signals` subscription | `on_commit()` |
+| Application data-rule composition through `ComposedHooks` | One serializer registered through `Serializers`; standalone entity guards and filters remain one `LifecycleHooks` value |
+
+`ComposedHooks`, `ComposedWriteSetHooks`, `WriteSetHook`, and `Signals` remain
+inside seaolim as distribution machinery. They are no longer public APIs.
+
 ## The traps, and what changes
 
 ### 1. Composing hooks silently disables validation
@@ -60,7 +172,14 @@ register_hooked_update::<notes::Entity, notes::ActiveModel>(&mut builder);
 register_hooked_delete::<notes::Entity, notes::ActiveModel>(&mut builder);
 ```
 
-The hooked update fetches the matching rows in a transaction, folds the patch into each row's `ActiveModel`, and calls `before_active_model_save` per row with `OperationType::Update`. The hook sees old values as `Unchanged` and patched values as `Set`, which is the whole picture DRF gives `perform_update`. A `Block` rolls the transaction back. Delete works the same way with `OperationType::Delete`, so one hook set can veto individual rows. SeaORM's row behaviors run again because each row goes through `ActiveModel::update` or `delete`.
+The hooked update fetches the matching rows in a transaction and folds the
+patch into each row's `ActiveModel`. Each proposed row passes through the
+internal save hook and the entity serializer's `validate()`, then the complete
+set passes through `validate_list()`. Persistence runs through the
+serializer's `update()` slot and its callable default. Delete follows the
+same validation path, then the builder deletes each row. Any rejection rolls
+the transaction back. SeaORM's row behaviors run because each row still goes
+through `ActiveModel::update` or `delete`.
 
 The cost is real: N statements for N matched rows instead of one. At the scale these projects run, that trade is fine. It is recorded in ADR 0001 with a revisit condition.
 
@@ -193,8 +312,9 @@ An agent extending a project on base Seaography has to know six undocumented fac
 1. Declare every data rule on the entity's one `Serializer` — per-row `validate()`, persistence overrides `create()`/`update()` around the callable default, cross-row `validate_list()`, post-commit `on_commit()`. The old registration points (`ComposedHooks`, `ComposedWriteSetHooks`, `WriteSetHook`, `Signals`) are not public API. Never use `MultiLifecycleHooks`.
 2. Register entities with `mutation: false`, then publish writes through the registrars. Pick generated or hooked per operation.
 3. Register the serializer once in one `Serializers` schema-data value. A data rule found anywhere else is a defect; a custom mutation needs a recorded reason.
+4. Attach a fresh `SignalBuffer` to each request that needs `on_commit()` delivery.
 
-Every rule violation is either impossible (the SDL parity test fails) or reviewable in one line of diff. Custom CRUD collapses to registrar calls plus hook sets that say only what the rule is.
+Every rule violation is either impossible (the SDL parity test fails) or reviewable in one line of diff. Custom CRUD collapses to registrar calls plus serializer methods that say only what the rule is.
 
 ## What stays upstream
 
@@ -213,4 +333,6 @@ Pinned to `seaography =2.0.0-rc.9` and `sea-orm =2.0.1` on Rust 1.95.0. The hook
 - `CONTEXT.md` defines the terms used everywhere (hook set, hooked builder, seam, signal, write surface).
 - `docs/seaography-drf-parity.md` is the gap analysis against DRF that motivated all of this.
 - `docs/adr/0001-hook-composition-strategy.md` records the no-fork decision and its amendments.
+- `docs/specs/CDN-4-serializers.md` records the serializer model, slot timing, migration, and guardrails.
+- `docs/adr/0003-drf-verbatim-naming.md` records why serializer slots keep DRF's names.
 - `tests/` doubles as usage examples. `serializers.rs` shows the per-row slots and the callable default, `list_validate.rs` shows cross-row rules, `on_commit.rs` shows post-commit observation, `hooked_mutations.rs` shows every registrar in one schema. The upstream hook-composition bug reproduction lives in `src/composed_hooks.rs`.
