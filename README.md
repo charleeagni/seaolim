@@ -23,16 +23,15 @@ context.hooks = LifecycleHooks::new(
 );
 ```
 
-With seaolim:
-
-```rust
-// Same shape, all five methods forwarded.
-context.hooks = LifecycleHooks::new(
-    ComposedHooks::default().add(TenantStamp).add(AuditLog),
-);
-```
-
-`ComposedHooks` also has no default fallthroughs. If upstream adds a sixth hook method, adopting it here is a visible code change, not a silent no-op. `tests/hook_forwarding.rs` reproduces the upstream bug against the real crate and is written to fail the day upstream fixes it.
+With seaolim there is nothing to compose: an entity's data rules live on its
+serializer (below), and the one internal composer that distributes them
+(`ComposedHooks`) forwards all five methods and has no default fallthroughs.
+If upstream adds a sixth hook method, adopting it is a visible code change,
+not a silent no-op. The unit tests in `src/composed_hooks.rs` reproduce the
+upstream bug against the real crate and are written to fail the day upstream
+fixes it. `MultiLifecycleHooks` stays banned. Lifecycle hooks an application
+still writes itself (entity guards, entity filters) attach as one
+`LifecycleHooks::new(...)` value, no composition involved.
 
 ### 2. Mutations are all-or-nothing per entity
 
@@ -80,18 +79,25 @@ contracts while seaolim still owns persistence and hook timing.
 
 `entity_watch` fires after a mutation with an entity name and an action. No row. Callers otherwise have to re-read the table after every write to recover the affected row.
 
-seaolim's `Signals` pairs the save hook, which sees the row, with `entity_watch`, which fires after commit:
+seaolim's serializer has an `on_commit()` slot: after the mutation's
+transaction commits, it runs once per affected row with the row as persisted
+(for delete, the row that died). It never fires for an aborted mutation.
 
 ```rust
-Signals::default().on("Notes", |action, row: Option<notes::ActiveModel>| async move {
-    // Create, update, and delete all deliver the affected row here
-    // when the hooked builders serve those mutations.
-});
+#[async_trait]
+impl Serializer<notes::ActiveModel> for NotesSerializer {
+    async fn on_commit(&self, action: OperationType, row: &notes::Model) {
+        // Create, update, and delete all deliver the committed row here
+        // when the hooked builders or restricted mutations serve them.
+    }
+}
 ```
 
-Handlers are typed per entity. The row travels through a per-request `SignalBuffer`, so concurrent requests never see each other's writes. Attach one with `Request::new(query).data(SignalBuffer::default())`.
-Hooked builders refresh the captured row after write-set hooks run, so signal
-payloads include set-level amendments.
+The row travels through a per-request `SignalBuffer`, so concurrent requests
+never see each other's writes. Attach one with
+`Request::new(query).data(SignalBuffer::default())`; without it `on_commit`
+has nowhere to carry rows and does not fire. Rows are captured after
+persistence, so payloads include every amendment.
 
 ### 6. A row hook cannot enforce a rule over siblings
 
@@ -100,43 +106,39 @@ all rows matched by an update, inspect each old revision beside its proposed
 replacement, or reject a reorder as one unit. Applications otherwise replace
 the whole generated mutation to enforce those rules.
 
-seaolim's hooked builders call a `WriteSetHook` once after every row save hook
-allows the mutation and before any persistence. The hook receives the open
-transaction and the complete write set. Update and delete rows include both
-the fetched model and mutable ActiveModel; create rows include the mutable
-ActiveModel.
+seaolim's builders call the serializer's list-level `validate` slot
+(`validate_list` — DRF's `ListSerializer.validate`, renamed because Rust
+forbids two methods named `validate` on one trait) once after every row has
+passed the per-row slots and before any persistence. The slot receives the
+open transaction and the complete write set: update and delete entries pair
+the fetched model with the mutable ActiveModel; create entries carry the
+mutable ActiveModel.
 
 ```rust
-struct LeaseRules;
-
-#[sea_orm::prelude::async_trait::async_trait]
-impl WriteSetHook for LeaseRules {
-    async fn before_write_set(
+#[async_trait]
+impl Serializer<notes::ActiveModel> for NotesSerializer {
+    async fn validate_list(
         &self,
-        ctx: &ResolverContext,
-        entity: &str,
-        action: OperationType,
         transaction: &DatabaseTransaction,
-        rows: &mut [WriteSetRow<'_>],
-    ) -> GuardAction {
+        write_set: &mut [WriteSetEntry<'_, notes::ActiveModel>],
+    ) -> Result<(), String> {
         // Query current siblings through `transaction`, then inspect or
-        // amend every proposed ActiveModel in `rows`.
-        GuardAction::Allow
+        // amend every proposed row in `write_set`. Err rejects the set.
+        Ok(())
     }
 }
 
 let schema = builder
     .schema_builder()
     .data(database)
-    .data(ComposedWriteSetHooks::default().add_for::<notes::Entity>(LeaseRules))
+    .data(Serializers::default().register::<notes::ActiveModel, _>(NotesSerializer))
     .finish()?;
 ```
 
 The existing `register_hooked_create_one`, `register_hooked_update`, and
-`register_hooked_delete` signatures do not change. A `Block` returns a
-GraphQL error and rolls back the transaction. Composed hooks run in
-registration order for their entity, carry amendments forward, and stop at
-the first block.
+`register_hooked_delete` signatures do not change. A rejection returns a
+GraphQL error and rolls back the transaction with no row persisted. Within
+one serializer, rule order is source order and the first rejection wins.
 
 ### 7. A flattened field that writes a set has nowhere to go
 
@@ -148,8 +150,9 @@ resolver runs no hooks.
 
 `register_restricted_model_set_mutation` is its set-shaped sibling. The
 domain rule selects and locks the rows; the library runs the per-row save
-hooks, the entity-scoped `WriteSetHook` over the complete set, persistence,
-the entity watch, and returns the rows as a non-null list.
+hooks, the entity serializer's list-level `validate` over the complete set,
+persistence, the entity watch, `on_commit` delivery, and returns the rows as
+a non-null list.
 
 ```rust
 #[sea_orm::prelude::async_trait::async_trait]
@@ -160,7 +163,7 @@ impl RestrictedModelSetMutation<notes::Entity, notes::ActiveModel> for ReorderNo
         transaction: &DatabaseTransaction,
     ) -> Result<PreparedModelSet<notes::ActiveModel, notes::Model>> {
         // Lock, read the rows this field writes, return them in write order.
-        // The cross-row rule stays in a WriteSetHook.
+        // The cross-row rule stays in the serializer's validate_list.
     }
 }
 
@@ -179,18 +182,17 @@ The registrar still runs every hook and persists the full set in one
 transaction, then returns whether the set affected at least one row.
 
 `prepare` answers "which rows, in what order". Everything that reads or
-amends siblings belongs in the write-set hook, so an application still finds
-one rule per entity in one composed place. `tests/restricted_model_set_mutations.rs`
-is the worked example.
+amends siblings belongs in the serializer's list-level `validate`, so an
+application still finds one rule per entity in one place.
+`tests/restricted_model_set_mutations.rs` is the worked example.
 
 ## Why this makes agent code smaller and safer
 
 An agent extending a project on base Seaography has to know six undocumented facts to avoid shipping a bug, and the failure mode for most of them is silence. An agent extending a project on seaolim follows four rules that fit in a CLAUDE.md:
 
-1. Compose hooks with `ComposedHooks`. Never use `MultiLifecycleHooks`.
+1. Declare every data rule on the entity's one `Serializer` — per-row `validate()`, persistence overrides `create()`/`update()` around the callable default, cross-row `validate_list()`, post-commit `on_commit()`. The old registration points (`ComposedHooks`, `ComposedWriteSetHooks`, `WriteSetHook`, `Signals`) are not public API. Never use `MultiLifecycleHooks`.
 2. Register entities with `mutation: false`, then publish writes through the registrars. Pick generated or hooked per operation.
-3. Write invariants live in hook sets, one rule per set. A custom mutation needs a recorded reason.
-4. Cross-row invariants live in `WriteSetHook` implementations registered for one entity through one `ComposedWriteSetHooks` schema-data value.
+3. Register the serializer once in one `Serializers` schema-data value. A data rule found anywhere else is a defect; a custom mutation needs a recorded reason.
 
 Every rule violation is either impossible (the SDL parity test fails) or reviewable in one line of diff. Custom CRUD collapses to registrar calls plus hook sets that say only what the rule is.
 
@@ -211,4 +213,4 @@ Pinned to `seaography =2.0.0-rc.9` and `sea-orm =2.0.1` on Rust 1.95.0. The hook
 - `CONTEXT.md` defines the terms used everywhere (hook set, hooked builder, seam, signal, write surface).
 - `docs/seaography-drf-parity.md` is the gap analysis against DRF that motivated all of this.
 - `docs/adr/0001-hook-composition-strategy.md` records the no-fork decision and its amendments.
-- `tests/` doubles as usage examples. `hook_forwarding.rs` is the upstream bug reproduction, `hooked_mutations.rs` shows every registrar in one schema, `signals.rs` shows typed signal handlers.
+- `tests/` doubles as usage examples. `serializers.rs` shows the per-row slots and the callable default, `list_validate.rs` shows cross-row rules, `on_commit.rs` shows post-commit observation, `hooked_mutations.rs` shows every registrar in one schema. The upstream hook-composition bug reproduction lives in `src/composed_hooks.rs`.

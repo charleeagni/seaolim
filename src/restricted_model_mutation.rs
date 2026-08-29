@@ -160,33 +160,50 @@ pub fn register_restricted_model_mutation<T, A, H>(
             let transaction = database.begin().await?;
             let PreparedModelWrite { write, permit } = hook.prepare(&ctx, &transaction).await?;
 
-            let result = match write {
-                ModelWrite::Noop => None,
-                ModelWrite::Insert(mut active_model) => {
-                    run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
-                    let model = active_model.insert(&transaction).await?;
-                    enforce_create_filter::<T>(hooks, &ctx, &object_name, &transaction, &model)
-                        .await?;
-                    Some(model)
-                }
-                ModelWrite::Update(mut active_model) => {
-                    run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
-                    Some(active_model.update(&transaction).await?)
-                }
-                ModelWrite::Delete {
-                    model,
-                    mut active_model,
-                } => {
-                    run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
-                    active_model.delete(&transaction).await?;
-                    Some(model)
-                }
-            };
+            // The save hook captures signal rows; every abort from here to
+            // commit must discard them (`crate::signals`).
+            let result =
+                crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                    let result = match write {
+                        ModelWrite::Noop => None,
+                        ModelWrite::Insert(mut active_model) => {
+                            run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
+                            let model = active_model.insert(&transaction).await?;
+                            enforce_create_filter::<T>(
+                                hooks,
+                                &ctx,
+                                &object_name,
+                                &transaction,
+                                &model,
+                            )
+                            .await?;
+                            Some(model)
+                        }
+                        ModelWrite::Update(mut active_model) => {
+                            run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
+                            Some(active_model.update(&transaction).await?)
+                        }
+                        ModelWrite::Delete {
+                            model,
+                            mut active_model,
+                        } => {
+                            run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
+                            active_model.delete(&transaction).await?;
+                            Some(model)
+                        }
+                    };
 
-            transaction.commit().await?;
+                    if let Some(model) = &result {
+                        crate::serializer::capture_on_commit_row::<A>(&ctx, &object_name, model);
+                    }
+                    transaction.commit().await?;
+                    Ok(result)
+                })
+                .await?;
             if result.is_some() {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }
+            crate::serializer::deliver_on_commit::<A>(&ctx, &object_name, action).await;
             permit.committed();
 
             if returns_boolean {

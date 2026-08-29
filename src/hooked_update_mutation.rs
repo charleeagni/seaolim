@@ -30,7 +30,10 @@ use seaography::{
     FilterInputBuilder, GuardAction, OperationType, UserContext,
 };
 
-use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
+use crate::serializer::{
+    capture_on_commit_row, deliver_on_commit, serializer_for, DefaultCallState, DefaultUpdate,
+};
+use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 pub struct HookedUpdateMutationBuilder {
     pub context: &'static BuilderContext,
@@ -109,55 +112,105 @@ impl HookedUpdateMutationBuilder {
                         .all(&transaction)
                         .await?;
 
-                    let mut writes = Vec::with_capacity(models.len());
-                    for model in models {
-                        let mut row: A = model.clone().into_active_model();
-                        for column in T::Column::iter() {
-                            if let ActiveValue::Set(value) = patch.get(column) {
-                                row.set(column, value);
+                    // The save hook captures signal rows; every abort from
+                    // here to commit must discard them (`crate::signals`).
+                    let updated =
+                        crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                            // Owned here so the future holds `A`, not `&A`,
+                            // keeping it `Send` without an `A: Sync` bound.
+                            let patch = patch;
+                            let serializer = serializer_for::<A>(&ctx);
+                            let mut writes = Vec::with_capacity(models.len());
+                            for model in models {
+                                let mut row: A = model.clone().into_active_model();
+                                for column in T::Column::iter() {
+                                    if let ActiveValue::Set(value) = patch.get(column) {
+                                        row.set(column, value);
+                                    }
+                                }
+                                if let GuardAction::Block(reason) = hooks.before_active_model_save(
+                                    &ctx,
+                                    &object_name,
+                                    OperationType::Update,
+                                    &mut row,
+                                ) {
+                                    return Err(guard_error(
+                                        reason,
+                                        "Save hook blocked the update.",
+                                    ));
+                                }
+                                if let Some(serializer) = serializer {
+                                    if let Err(reason) = serializer.validate(&mut row, Some(&model))
+                                    {
+                                        return Err(guard_error(
+                                            Some(reason),
+                                            "Rejected by the serializer's validate().",
+                                        ));
+                                    }
+                                }
+                                writes.push((model, row));
                             }
-                        }
-                        if let GuardAction::Block(reason) = hooks.before_active_model_save(
-                            &ctx,
-                            &object_name,
-                            OperationType::Update,
-                            &mut row,
-                        ) {
-                            return Err(guard_error(reason, "Save hook blocked the update."));
-                        }
-                        writes.push((model, row));
-                    }
 
-                    let mut write_set: Vec<_> = writes
-                        .iter_mut()
-                        .map(|(old_model, active_model)| WriteSetRow::Update {
-                            old_model,
-                            active_model,
+                            let mut write_set: Vec<_> = writes
+                                .iter_mut()
+                                .map(|(old_model, active_model)| WriteSetRow::Update {
+                                    old_model,
+                                    active_model,
+                                })
+                                .collect();
+                            if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
+                                &ctx,
+                                &object_name,
+                                OperationType::Update,
+                                &transaction,
+                                &mut write_set,
+                            )
+                            .await
+                            {
+                                return Err(guard_error(
+                                    reason,
+                                    "Write-set rule blocked the update.",
+                                ));
+                            }
+                            drop(write_set);
+
+                            // Persistence belongs to the serializer's
+                            // update() slot; entities without a serializer
+                            // keep the plain update. The guardrail rejects
+                            // an override that resolved neither the default
+                            // nor an escape hatch (`crate::serializer`).
+                            let mut updated = Vec::with_capacity(writes.len());
+                            for (old_model, row) in writes {
+                                let (result, persisted) = match serializer {
+                                    Some(serializer) => {
+                                        let state = DefaultCallState::default();
+                                        let result = serializer
+                                            .update(
+                                                &old_model,
+                                                row,
+                                                DefaultUpdate::new(&transaction, state.clone()),
+                                            )
+                                            .await?;
+                                        state.guard_forgotten_default(&object_name, "update")?;
+                                        (result, state.persisted())
+                                    }
+                                    None => (row.update(&transaction).await?, true),
+                                };
+                                if persisted {
+                                    capture_on_commit_row::<A>(&ctx, &object_name, &result);
+                                }
+                                updated.push(result);
+                            }
+
+                            transaction.commit().await?;
+                            Ok(updated)
                         })
-                        .collect();
-                    if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
-                        &ctx,
-                        &object_name,
-                        OperationType::Update,
-                        &transaction,
-                        &mut write_set,
-                    )
-                    .await
-                    {
-                        return Err(guard_error(reason, "Write-set hook blocked the update."));
-                    }
-                    drop(write_set);
-
-                    let mut updated = Vec::with_capacity(writes.len());
-                    for (_, row) in writes {
-                        updated.push(row.update(&transaction).await?);
-                    }
-
-                    transaction.commit().await?;
+                        .await?;
 
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Update)
                         .await;
+                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Update).await;
 
                     Ok(Some(FieldValue::list(
                         updated.into_iter().map(FieldValue::owned_any),

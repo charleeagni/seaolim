@@ -1,57 +1,60 @@
 //! The hooked update/delete builders must be SDL-identical to upstream's
-//! generated bundle (drift pin) and must run the save hook on the paths
-//! upstream skips.
+//! generated bundle (drift pin) and must drive the serializer slots on the
+//! paths upstream skips: update persistence through `update()`, delete
+//! vetoes through list-level `validate`, and `entity_filter` on create.
 
 mod common;
 
-use std::any::Any;
 use std::sync::LazyLock;
 
 use common::probes;
-use sea_orm::{ActiveValue, ColumnTrait, Condition, Set};
+use sea_orm::{ColumnTrait, Condition, DatabaseTransaction, Set};
 use seaography::{
-    async_graphql::dynamic::ResolverContext, Builder, BuilderContext, GuardAction, LifecycleHooks,
-    LifecycleHooksInterface, OperationType,
+    async_graphql, async_graphql::dynamic::ResolverContext, Builder, BuilderContext,
+    LifecycleHooks, LifecycleHooksInterface, OperationType,
 };
 
 use seaolim::{
     register_generated_mutations, register_hooked_create_one, register_hooked_delete,
-    register_hooked_update, ComposedHooks, GeneratedMutations,
+    register_hooked_update, DefaultUpdate, GeneratedMutations, Serializer, Serializers,
+    WriteSetEntry,
 };
 
-/// Stamps updates and vetoes deleting rows whose value is "keep".
-struct WriteRules;
+/// The probes data contract for these tests: updates are stamped around the
+/// default save, and rows whose value is "keep" refuse deletion.
+struct ProbeRules;
 
-impl LifecycleHooksInterface for WriteRules {
-    fn before_active_model_save(
+#[sea_orm::prelude::async_trait::async_trait]
+impl Serializer<probes::ActiveModel> for ProbeRules {
+    async fn update(
         &self,
-        _ctx: &ResolverContext,
-        _entity: &str,
-        action: OperationType,
-        active_model: &mut dyn Any,
-    ) -> GuardAction {
-        let Some(row) = active_model.downcast_mut::<probes::ActiveModel>() else {
-            return GuardAction::Allow;
-        };
-        match action {
-            OperationType::Update => {
-                row.stamp = Set(Some("updated-by-hook".to_owned()));
-                GuardAction::Allow
-            }
-            OperationType::Delete => {
-                if matches!(&row.value, ActiveValue::Unchanged(value) if value == "keep") {
-                    GuardAction::Block(Some("row is protected".to_owned()))
-                } else {
-                    GuardAction::Allow
+        _old_row: &probes::Model,
+        mut row: probes::ActiveModel,
+        default_update: DefaultUpdate<'_, probes::ActiveModel>,
+    ) -> async_graphql::Result<probes::Model> {
+        row.stamp = Set(Some("updated-by-serializer".to_owned()));
+        default_update.call(row).await
+    }
+
+    async fn validate_list(
+        &self,
+        _transaction: &DatabaseTransaction,
+        write_set: &mut [WriteSetEntry<'_, probes::ActiveModel>],
+    ) -> Result<(), String> {
+        for entry in write_set {
+            if let WriteSetEntry::Delete { old_row, .. } = entry {
+                if old_row.value == "keep" {
+                    return Err("row is protected".to_owned());
                 }
             }
-            _ => GuardAction::Allow,
         }
+        Ok(())
     }
 }
 
 /// Scopes creates: rows with value "forbidden" are outside the caller's
-/// visible set, so creating one must fail.
+/// visible set, so creating one must fail. Entity filters stay Seaography
+/// lifecycle configuration, not serializer slots.
 struct CreateScope;
 
 impl LifecycleHooksInterface for CreateScope {
@@ -74,21 +77,14 @@ fn context_with(hooks: LifecycleHooks) -> BuilderContext {
 }
 
 static PLAIN: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
-static RULED: LazyLock<BuilderContext> = LazyLock::new(|| {
-    context_with(LifecycleHooks::new(
-        ComposedHooks::default().add(WriteRules),
-    ))
-});
-static SCOPED: LazyLock<BuilderContext> = LazyLock::new(|| {
-    context_with(LifecycleHooks::new(
-        ComposedHooks::default().add(CreateScope),
-    ))
-});
+static SCOPED: LazyLock<BuilderContext> =
+    LazyLock::new(|| context_with(LifecycleHooks::new(CreateScope)));
 
 /// Full bundle, with create-one, update, and delete served by the hooked
 /// builders and create-batch by the generated one.
 async fn hooked_schema(
     context: &'static BuilderContext,
+    serializers: Serializers,
 ) -> seaography::async_graphql::dynamic::Schema {
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(context, database.clone());
@@ -108,21 +104,26 @@ async fn hooked_schema(
     builder
         .schema_builder()
         .data(database)
+        .data(serializers)
         .finish()
         .expect("build hooked schema")
+}
+
+fn probe_rules() -> Serializers {
+    Serializers::default().register::<probes::ActiveModel, _>(ProbeRules)
 }
 
 #[tokio::test]
 async fn hooked_bundle_is_sdl_identical_to_native_bundle() {
     assert_eq!(
-        hooked_schema(&PLAIN).await.sdl(),
+        hooked_schema(&PLAIN, probe_rules()).await.sdl(),
         common::probes_schema(&PLAIN).await.sdl()
     );
 }
 
 #[tokio::test]
-async fn update_runs_the_save_hook_per_row() {
-    let schema = hooked_schema(&RULED).await;
+async fn update_runs_the_serializer_slot_per_row() {
+    let schema = hooked_schema(&PLAIN, probe_rules()).await;
 
     let response = schema
         .execute(r#"mutation { probesCreateOne(data: { value: "a" }) { id } }"#)
@@ -140,13 +141,13 @@ async fn update_runs_the_save_hook_per_row() {
     let data = serde_json::to_value(response.data).expect("serialize");
     assert_eq!(
         data["probesUpdate"],
-        serde_json::json!([{ "value": "b", "stamp": "updated-by-hook" }])
+        serde_json::json!([{ "value": "b", "stamp": "updated-by-serializer" }])
     );
 }
 
 #[tokio::test]
 async fn create_enforces_the_entity_filter() {
-    let schema = hooked_schema(&SCOPED).await;
+    let schema = hooked_schema(&SCOPED, probe_rules()).await;
 
     let allowed = schema
         .execute(r#"mutation { probesCreateOne(data: { value: "fine" }) { value } }"#)
@@ -173,8 +174,8 @@ async fn create_enforces_the_entity_filter() {
 }
 
 #[tokio::test]
-async fn delete_lets_a_hook_veto_individual_rows() {
-    let schema = hooked_schema(&RULED).await;
+async fn delete_lets_the_serializer_veto_individual_rows() {
+    let schema = hooked_schema(&PLAIN, probe_rules()).await;
 
     for value in ["keep", "discard"] {
         let response = schema

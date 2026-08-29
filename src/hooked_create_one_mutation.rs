@@ -26,7 +26,10 @@ use seaography::{
     OperationType, UserContext,
 };
 
-use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
+use crate::serializer::{
+    capture_on_commit_row, deliver_on_commit, serializer_for, DefaultCallState, DefaultCreate,
+};
+use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 pub struct HookedCreateOneMutationBuilder {
     pub context: &'static BuilderContext,
@@ -88,59 +91,107 @@ impl HookedCreateOneMutationBuilder {
                         input_object,
                     )?;
 
-                    if let GuardAction::Block(reason) = hooks.before_active_model_save(
-                        &ctx,
-                        &object_name,
-                        OperationType::Create,
-                        &mut active_model,
-                    ) {
-                        return Err(guard_error(reason, "Blocked by before_active_model_save."));
-                    }
+                    // The save hook captures signal rows; every abort from
+                    // here to commit must discard them (`crate::signals`).
+                    let result =
+                        crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                            if let GuardAction::Block(reason) = hooks.before_active_model_save(
+                                &ctx,
+                                &object_name,
+                                OperationType::Create,
+                                &mut active_model,
+                            ) {
+                                return Err(guard_error(
+                                    reason,
+                                    "Blocked by before_active_model_save.",
+                                ));
+                            }
 
-                    let mut write_set = [WriteSetRow::Create {
-                        active_model: &mut active_model,
-                    }];
-                    if let GuardAction::Block(reason) = run_write_set_hooks::<T>(
-                        &ctx,
-                        &object_name,
-                        OperationType::Create,
-                        &transaction,
-                        &mut write_set,
-                    )
-                    .await
-                    {
-                        return Err(guard_error(reason, "Write-set hook blocked the create."));
-                    }
+                            let serializer = serializer_for::<A>(&ctx);
+                            if let Some(serializer) = serializer {
+                                if let Err(reason) = serializer.validate(&mut active_model, None) {
+                                    return Err(guard_error(
+                                        Some(reason),
+                                        "Rejected by the serializer's validate().",
+                                    ));
+                                }
+                            }
 
-                    let result = active_model.insert(&transaction).await?;
+                            let mut write_set = [WriteSetRow::Create {
+                                active_model: &mut active_model,
+                            }];
+                            if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
+                                &ctx,
+                                &object_name,
+                                OperationType::Create,
+                                &transaction,
+                                &mut write_set,
+                            )
+                            .await
+                            {
+                                return Err(guard_error(
+                                    reason,
+                                    "Write-set rule blocked the create.",
+                                ));
+                            }
 
-                    if let Some(filter) =
-                        hooks.entity_filter(&ctx, &object_name, OperationType::Create)
-                    {
-                        let mut primary_key = Condition::all();
-                        for key in <T::PrimaryKey as Iterable>::iter() {
-                            let column = key.into_column();
-                            primary_key = primary_key.add(column.eq(result.get(column)));
-                        }
-                        let in_scope = T::find()
-                            .filter(primary_key)
-                            .filter(filter)
-                            .one(&transaction)
-                            .await?
-                            .is_some();
-                        if !in_scope {
-                            return Err(guard_error(
-                                Some("created row is outside the caller's scope".to_owned()),
-                                "Entity filter rejected the create.",
-                            ));
-                        }
-                    }
+                            // Persistence belongs to the serializer's
+                            // create() slot; entities without a serializer
+                            // keep the plain insert. The guardrail rejects
+                            // an override that resolved neither the default
+                            // nor an escape hatch (`crate::serializer`).
+                            let (result, persisted) = match serializer {
+                                Some(serializer) => {
+                                    let state = DefaultCallState::default();
+                                    let result = serializer
+                                        .create(
+                                            active_model,
+                                            DefaultCreate::new(&transaction, state.clone()),
+                                        )
+                                        .await?;
+                                    state.guard_forgotten_default(&object_name, "create")?;
+                                    (result, state.persisted())
+                                }
+                                None => (active_model.insert(&transaction).await?, true),
+                            };
 
-                    transaction.commit().await?;
+                            if let (true, Some(filter)) = (
+                                persisted,
+                                hooks.entity_filter(&ctx, &object_name, OperationType::Create),
+                            ) {
+                                let mut primary_key = Condition::all();
+                                for key in <T::PrimaryKey as Iterable>::iter() {
+                                    let column = key.into_column();
+                                    primary_key = primary_key.add(column.eq(result.get(column)));
+                                }
+                                let in_scope = T::find()
+                                    .filter(primary_key)
+                                    .filter(filter)
+                                    .one(&transaction)
+                                    .await?
+                                    .is_some();
+                                if !in_scope {
+                                    return Err(guard_error(
+                                        Some(
+                                            "created row is outside the caller's scope".to_owned(),
+                                        ),
+                                        "Entity filter rejected the create.",
+                                    ));
+                                }
+                            }
+
+                            if persisted {
+                                capture_on_commit_row::<A>(&ctx, &object_name, &result);
+                            }
+                            transaction.commit().await?;
+                            Ok(result)
+                        })
+                        .await?;
 
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Create)
                         .await;
+                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Create).await;
 
                     Ok(Some(FieldValue::owned_any(result)))
                 })
