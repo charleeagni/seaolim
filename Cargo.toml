@@ -9,6 +9,9 @@ license = "MIT OR Apache-2.0"
 # Re-audit docs/seaography-drf-parity.md on any dependency bump.
 sea-orm = { version = "=2.0.1", features = ["runtime-tokio-rustls", "seaography", "sqlx-sqlite"] }
 seaography = { version = "=2.0.0-rc.9", default-features = false, features = ["field-camel-case", "macros", "with-chrono", "with-json"] }
+# Already in the tree through sea-orm's runtime; used only for the
+# task-local that carries `CurrentAction` across an action's resolution.
+tokio = { version = "1", features = ["rt"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

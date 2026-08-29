@@ -13,6 +13,13 @@
 //!   `WriteSetHook`, `Signals`) are internal machinery the serializer
 //!   compiles down to. Callers attach a fresh [`SignalBuffer`] per request
 //!   for `on_commit()` delivery.
+//! - [`register_action`] publishes a custom command mutation whose
+//!   orchestration is one application-authored [`Action`] — Seaolim's view,
+//!   in DRF's sense. The action receives an [`ActionContext`]
+//!   (`get_object`, `get_serializer`, `get_serializer_for`) and never a
+//!   database handle; each [`BoundSerializer::save`] is one independently
+//!   committed stage running the entity's full serializer lifecycle, and
+//!   [`CurrentAction`] carries the action's name to guards and slots.
 //! - [`register_generated_mutations`] publishes a chosen subset of the
 //!   generated mutation bundle.
 //! - [`register_hooked_create_one`], [`register_hooked_update`], and
@@ -31,6 +38,8 @@
 //! Seaography did at the pinned version; ADR 0001 records why this is a
 //! library and not a fork.
 
+pub mod action;
+pub mod action_context;
 pub mod arguments;
 mod composed_hooks;
 pub mod generated_mutations;
@@ -44,6 +53,8 @@ pub mod serializer;
 mod signals;
 mod write_set_hooks;
 
+pub use action::{register_action, Action, ActionField, CurrentAction};
+pub use action_context::{ActionContext, BoundSerializer};
 pub use arguments::{id_argument, string_argument};
 pub use generated_mutations::{register_generated_mutations, GeneratedMutations};
 pub use hooked_create_one_mutation::register_hooked_create_one;
