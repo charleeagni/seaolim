@@ -70,6 +70,25 @@ from the code, fix one of them.
   `SignalBuffer`. Since CDN-4 the `Signals` hook set is internal
   machinery; applications observe committed rows through the serializer's
   `on_commit()`, which rides the same capture/drain buffer.
+- **Action** — a custom command published as one GraphQL mutation
+  (CDN-3, DRF-verbatim: a `ViewSet` custom action): an
+  application-authored async function that orchestrates argument
+  validation, scoped reads, staged writes, and external side effects
+  through an opaque action context — never through raw SeaORM. Not a
+  replacement for generated CRUD.
+- **Stage** — one committed write inside an action: a fresh short-lived
+  transaction running the full write lifecycle, committed before the
+  action continues. A later failure never rolls back an earlier stage;
+  the error instead carries the durable row's ID (ADR 0002). No
+  transaction is held across an external call.
+- **Patch** — the narrow description of the change an action's update
+  stage applies: it names only explicitly writable columns and is folded
+  into the scoped, freshly fetched row, so an action cannot smuggle an
+  arbitrary write past field guards.
+- **Current action** — the identity of the action a request is
+  executing, available where rules are declared (DRF-verbatim:
+  `self.action`), so a guard or serializer rule can vary by which action
+  is driving the write.
 - **Seam** — hand-written code where a generated contract cannot express
   the behavior. Every seam carries a recorded reason.
 - **Override record** — the written justification a seam must have: the
@@ -78,6 +97,9 @@ from the code, fix one of them.
 - **Blast radius** — the surface a change can affect. The design goal is
   one field or one rule per override, never a whole endpoint.
 - **Write surface** — everything callers can mutate: published bundle
-  members plus seams. Column skip policies apply even to entities
-  registered `mutation: false`, so registration changes cannot silently
-  widen it.
+  members, seams, and action mutations. Every action stage commits
+  through the same guarded write path as the published writes, and
+  action code has no raw SeaORM access, so an action widens the surface
+  only by the mutation it declares (ADR 0002). Column skip policies
+  apply even to entities registered `mutation: false`, so registration
+  changes cannot silently widen it.
