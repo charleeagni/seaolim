@@ -11,6 +11,13 @@ from the code, fix one of them.
 - **Selective registration** — publishing only chosen writes from the
   bundle via `register_generated_mutations`, with the entity registered
   `mutation: false`.
+- **View.** One registered GraphQL mutation field. Generated, hooked,
+  restricted, set, and action mutations are all views.
+- **Serializer binding.** The serializer selected for one `(view, model)`
+  pair. Another view over the same model may bind a different serializer.
+- **ViewSerializers.** The binding table passed to one registrar. It maps
+  each bound `ActiveModel` type to that view's serializer and is never request
+  data.
 - **Hook set** — one implementation of `LifecycleHooksInterface` carrying
   one rule (a guard, a filter, a stamp, a watch).
 - **Composite hook** — `ComposedHooks`, the composer of hook sets. Since
@@ -40,12 +47,11 @@ from the code, fix one of them.
   create-one, update, or delete mutation. It adds the per-row and set-level
   hook calls that upstream lacks, plus create scoping. Drift against
   upstream is pinned by an SDL-parity test.
-- **Serializer** — the per-entity object (CDN-4, DRF-verbatim) owning the
-  entity's data contract: `validate()` per row plus `create()`/`update()`
-  that own persistence around a callable default. One serializer per
-  entity, in one file, registered once via `Serializers` schema data; the
-  hooked builders drive their writes through it. Registration never
-  changes the SDL.
+- **Serializer** — an object bound to one or more views for a model. It owns
+  `validate()` per row plus `create()` and `update()` around a callable
+  default. A model may use different serializers in different views, and a
+  serializer type may be reused by several views. Bindings never change the
+  SDL.
 - **List-level validate** — the serializer's `validate_list` slot (DRF's
   list-wrapper `validate`; Rust forbids a second `validate` on one trait).
   Runs once per mutation over the complete write set, after per-row

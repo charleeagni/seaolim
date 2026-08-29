@@ -7,7 +7,7 @@ use std::sync::LazyLock;
 use common::probes;
 use seaography::{Builder, BuilderContext};
 
-use seaolim::{register_generated_mutations, GeneratedMutations};
+use seaolim::{register_generated_mutations, GeneratedMutations, ViewSerializers};
 
 static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
 static INSERT_POLICY_CONTEXT: LazyLock<BuilderContext> = LazyLock::new(|| {
@@ -23,7 +23,11 @@ async fn selective_sdl(context: &'static BuilderContext, mutations: GeneratedMut
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(context, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
-    register_generated_mutations::<probes::Entity, probes::ActiveModel>(&mut builder, mutations);
+    register_generated_mutations::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        mutations,
+        ViewSerializers::default(),
+    );
     builder
         .schema_builder()
         .data(database)

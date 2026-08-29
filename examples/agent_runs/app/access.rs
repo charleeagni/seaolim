@@ -40,8 +40,7 @@ impl LifecycleHooksInterface for AgentRunAccess {
         entity: &str,
         action: OperationType,
     ) -> GuardAction {
-        if entity != "AgentRuns"
-            || !matches!(action, OperationType::Create | OperationType::Update)
+        if entity != "AgentRuns" || !matches!(action, OperationType::Create | OperationType::Update)
         {
             return GuardAction::Allow;
         }
@@ -85,7 +84,9 @@ pub fn effort_display_options() -> ColumnOptions {
     }));
     options.output_conversion = Some(Arc::new(|value| {
         let sea_orm::Value::String(Some(value)) = value else {
-            return Err(seaography::async_graphql::Error::new("expected a string effort"));
+            return Err(seaography::async_graphql::Error::new(
+                "expected a string effort",
+            ));
         };
         Ok(Some(FieldValue::value(value.to_uppercase())))
     }));

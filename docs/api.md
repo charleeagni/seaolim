@@ -2,10 +2,10 @@
 
 # API guide
 
-Seaolim has three mutation paths. Generated mutations call Seaography's
-original resolvers. Hooked mutations preserve those GraphQL fields but add
-Seaolim's serializer lifecycle. Restricted mutations create a custom GraphQL
-field while the library owns its resolver and transaction.
+Seaolim has four mutation paths. Generated mutations preserve Seaography's
+fields, hooked mutations expose the same fields with Seaolim's lifecycle,
+restricted mutations create a custom field with library-owned persistence,
+and actions run custom commands as committed stages.
 
 Register the entity with `mutation: false` before using any Seaolim registrar:
 
@@ -19,9 +19,10 @@ seaography::register_entity!(builder, todos, mutation: false);
 | --- | --- |
 | Generated fields | `GeneratedMutations`, `register_generated_mutations` |
 | Hooked fields | `register_hooked_create_one`, `register_hooked_update`, `register_hooked_delete` |
-| Entity rules | `Serializer`, `Serializers`, `WriteSetEntry`, `DefaultCreate`, `DefaultUpdate`, `SignalBuffer` |
+| View rules | `Serializer`, `ViewSerializers`, `WriteSetEntry`, `DefaultCreate`, `DefaultUpdate`, `SignalBuffer` |
 | One-row restricted fields | `RestrictedModelMutation`, `RestrictedMutationField`, `ModelWrite`, `PreparedModelWrite`, `WritePermit`, `register_restricted_model_mutation` |
 | Set restricted fields | `RestrictedModelSetMutation`, `ModelSetWrite`, `PreparedModelSet`, `register_restricted_model_set_mutation` |
+| Actions | `Action`, `ActionContext`, `ActionField`, `CurrentAction`, `register_action` |
 | Dynamic field helpers | `string_argument`, `id_argument`, `mutation_error`, `ErrorExtension`, `error_keys` |
 
 The hooked mutation modules also expose low-level builder types. The sections
@@ -29,17 +30,17 @@ below cover every item in this map and those builders.
 
 ## Behavior by mutation path
 
-| Behavior | Generated | Hooked | Restricted one | Restricted set |
-| --- | --- | --- | --- | --- |
-| Seaography entity guard | Yes | Yes | Yes, unless `hook_owns_authorization()` is set | Yes, unless `hook_owns_authorization()` is set |
-| Seaography field guards | Seaography's original behavior | Create and update fields | No | No |
-| Seaography `before_active_model_save` | Seaography default behavior | Yes, per row | Yes, per row | Yes, per row |
-| `Serializer::validate` | No | Yes, per row | No | No |
-| `Serializer::validate_list` | No | Yes, once | No | Yes, once |
-| `Serializer::create` and `update` | No | Yes | No | No |
-| Create `entity_filter` check | Seaography default behavior | Yes | Yes | Yes |
-| `Serializer::on_commit` | No | Yes | Yes | Yes |
-| Library-owned transaction | Seaography default behavior | Yes | Yes | Yes |
+| Behavior | Generated with bindings | Hooked | Restricted one | Restricted set | Action stage |
+| --- | --- | --- | --- | --- | --- |
+| Seaography entity guard | Yes | Yes | Yes, unless `hook_owns_authorization()` is set | Yes, unless `hook_owns_authorization()` is set | Yes |
+| Seaography field guards | Create and update fields | Create and update fields | No | No | Yes |
+| Seaography `before_active_model_save` | Yes, per row | Yes, per row | Yes, per row | Yes, per row | Yes, per row |
+| `Serializer::validate` | Yes, per row | Yes, per row | No | No | Yes, per row |
+| `Serializer::validate_list` | Yes, once | Yes, once | No | Yes, once | Yes, once per stage |
+| `Serializer::create` and `update` | Yes | Yes | No | No | Yes |
+| Create `entity_filter` check | Yes | Yes | Yes | Yes | Yes |
+| `Serializer::on_commit` | Yes | Yes | Yes | Yes | Yes |
+| Library-owned transaction | Yes | Yes | Yes | Yes | Yes, one per stage |
 
 "Restricted one" and "restricted set" refer to the registrars described in
 [Restricted mutation fields](#restricted-mutation-fields).
@@ -47,10 +48,11 @@ below cover every item in this map and those builders.
 ## Generated mutations
 
 `register_generated_mutations` publishes selected fields from Seaography's
-original mutation bundle. It does not add serializer behavior.
+mutation bundle. An empty binding table keeps the upstream resolver. A
+non-empty table selects SDL-identical hooked resolvers for the chosen fields.
 
 ```rust
-use seaolim::{register_generated_mutations, GeneratedMutations};
+use seaolim::{register_generated_mutations, GeneratedMutations, ViewSerializers};
 
 register_generated_mutations::<todos::Entity, todos::ActiveModel>(
     &mut builder,
@@ -60,6 +62,8 @@ register_generated_mutations::<todos::Entity, todos::ActiveModel>(
         update: false,
         delete: false,
     },
+    ViewSerializers::default()
+        .serializer::<todos::ActiveModel, _>(CreateTodoSerializer),
 );
 ```
 
@@ -74,11 +78,24 @@ These registrars replace one generated field with an SDL-identical resolver:
 ```rust
 use seaolim::{
     register_hooked_create_one, register_hooked_delete, register_hooked_update,
+    ViewSerializers,
 };
 
-register_hooked_create_one::<todos::Entity, todos::ActiveModel>(&mut builder);
-register_hooked_update::<todos::Entity, todos::ActiveModel>(&mut builder);
-register_hooked_delete::<todos::Entity, todos::ActiveModel>(&mut builder);
+register_hooked_create_one::<todos::Entity, todos::ActiveModel>(
+    &mut builder,
+    ViewSerializers::default()
+        .serializer::<todos::ActiveModel, _>(CreateTodoSerializer),
+);
+register_hooked_update::<todos::Entity, todos::ActiveModel>(
+    &mut builder,
+    ViewSerializers::default()
+        .serializer::<todos::ActiveModel, _>(UpdateTodoSerializer),
+);
+register_hooked_delete::<todos::Entity, todos::ActiveModel>(
+    &mut builder,
+    ViewSerializers::default()
+        .serializer::<todos::ActiveModel, _>(DeleteTodoSerializer),
+);
 ```
 
 `register_hooked_create_one` inserts one row in a transaction, runs the
@@ -99,13 +116,14 @@ respective modules. Their `to_field` methods return an async-graphql dynamic
 `Field`. The registration functions are the normal entry points because they
 also add the required input and output types.
 
-There is no hooked create-batch registrar. `create_batch: true` selects
-Seaography's original create-batch resolver, which does not run a `Serializer`.
+There is no separate hooked create-batch registrar. A bound generated
+create-batch uses Seaolim's serializer-aware batch builder.
 
 ## Serializers
 
-Implement `Serializer<ActiveModel>` once per entity. Every method has a default,
-so an empty implementation accepts rows and uses normal persistence.
+Implement `Serializer<ActiveModel>` for each rule set a view needs. Every
+method has a default, so an empty implementation accepts rows and uses normal
+persistence.
 
 | Method | Timing | Purpose |
 | --- | --- | --- |
@@ -134,22 +152,44 @@ entity and field guards
 
 ### Registering serializers
 
-`Serializers` maps each SeaORM `ActiveModel` type to one serializer. A later
-registration for the same `ActiveModel` replaces the earlier one.
+`ViewSerializers` maps model types to serializers for one mutation view. Pass
+the table to that view's registrar. A later binding for the same model in one
+table replaces the earlier binding.
 
 ```rust
-use seaolim::Serializers;
+use seaolim::{register_action, ActionField, ViewSerializers};
 
-let serializers = Serializers::default()
-    .register::<todos::ActiveModel, _>(TodoSerializer)
-    .register::<lists::ActiveModel, _>(ListSerializer);
-
-let schema = builder
-    .schema_builder()
-    .data(database)
-    .data(serializers)
-    .finish()?;
+register_action::<todos::Entity, _>(
+    &mut builder,
+    ActionField::new("archiveTodo", OperationType::Update),
+    ArchiveTodo,
+    ViewSerializers::default()
+        .serializer::<todos::ActiveModel, _>(ArchiveTodoSerializer)
+        .serializer::<audit_entries::ActiveModel, _>(AuditEntrySerializer),
+);
 ```
+
+An unbound model takes the plain write path. Bindings are not schema or request
+data, and a view never searches another view's table.
+
+### CDN-4 to CDN-5 registration migration
+
+Remove the schema `.data(...)` call and pass a `ViewSerializers` value to each
+registrar.
+
+| Registrar | CDN-4 call | CDN-5 call |
+| --- | --- | --- |
+| Generated bundle | `register_generated_mutations(builder, fields)` | `register_generated_mutations(builder, fields, bindings)` |
+| Hooked create | `register_hooked_create_one(builder)` | `register_hooked_create_one(builder, bindings)` |
+| Hooked update | `register_hooked_update(builder)` | `register_hooked_update(builder, bindings)` |
+| Hooked delete | `register_hooked_delete(builder)` | `register_hooked_delete(builder, bindings)` |
+| Restricted one-row | `register_restricted_model_mutation(builder, field, hook)` | `register_restricted_model_mutation(builder, field, hook, bindings)` |
+| Restricted set | `register_restricted_model_set_mutation(builder, field, hook)` | `register_restricted_model_set_mutation(builder, field, hook, bindings)` |
+| Action | `register_action(builder, field, action)` | `register_action(builder, field, action, bindings)` |
+
+The old `Serializers::default().register::<A, _>(serializer)` plus schema
+`.data(...)` becomes
+`ViewSerializers::default().serializer::<A, _>(serializer)` at each call above.
 
 ### Persistence handles
 

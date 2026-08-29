@@ -1,5 +1,9 @@
 # CDN-4: Serializers — one object per entity owning the data contract
 
+> CDN-5 supersedes CDN-4's serializer selection and registration rules. See
+> [CDN-5: View-scoped serializers](CDN-5-view-scoped-serializers.md). The slot
+> lifecycle and persistence guardrails in this document remain authoritative.
+
 ## Status
 
 Proposed. Part of the DRF view + serializer restructuring (story

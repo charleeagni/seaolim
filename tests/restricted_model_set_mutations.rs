@@ -20,7 +20,8 @@ use seaography::{
 };
 use seaolim::{
     register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
-    RestrictedModelSetMutation, RestrictedMutationField, Serializer, Serializers, WriteSetEntry,
+    RestrictedModelSetMutation, RestrictedMutationField, Serializer, ViewSerializers,
+    WriteSetEntry,
 };
 
 /// Selects the parent's rows in the requested order. Ordering the set is a
@@ -128,7 +129,7 @@ impl Serializer<write_rows::ActiveModel> for RejectEveryReorder {
 }
 
 async fn schema_with(
-    serializers: Serializers,
+    serializers: ViewSerializers,
 ) -> (
     seaography::async_graphql::dynamic::Schema,
     sea_orm::DatabaseConnection,
@@ -162,6 +163,7 @@ async fn schema_with(
                 TypeRef::named_nn_list_nn(TypeRef::INT),
             )),
         ReorderChildren,
+        serializers,
     );
     register_restricted_model_set_mutation::<write_rows::Entity, write_rows::ActiveModel, _>(
         &mut builder,
@@ -172,11 +174,11 @@ async fn schema_with(
             ))
             .returns_boolean(),
         DeleteChildren,
+        ViewSerializers::default(),
     );
     let schema = builder
         .schema_builder()
         .data(database.clone())
-        .data(serializers)
         .finish()
         .expect("build restricted set schema");
     (schema, database)
@@ -188,7 +190,7 @@ const REORDER: &str =
 #[tokio::test]
 async fn list_validate_amends_siblings_and_the_field_keeps_its_flat_shape() {
     let (schema, database) = schema_with(
-        Serializers::default().register::<write_rows::ActiveModel, _>(RevisionIsPosition),
+        ViewSerializers::default().serializer::<write_rows::ActiveModel, _>(RevisionIsPosition),
     )
     .await;
 
@@ -216,7 +218,7 @@ async fn list_validate_amends_siblings_and_the_field_keeps_its_flat_shape() {
 
 #[tokio::test]
 async fn a_set_delete_can_preserve_a_boolean_success_contract() {
-    let (schema, database) = schema_with(Serializers::default()).await;
+    let (schema, database) = schema_with(ViewSerializers::default()).await;
 
     assert!(schema
         .sdl()
@@ -238,7 +240,7 @@ async fn a_set_delete_can_preserve_a_boolean_success_contract() {
 #[tokio::test]
 async fn a_rejecting_list_validate_rolls_the_whole_set_back() {
     let (schema, database) = schema_with(
-        Serializers::default().register::<write_rows::ActiveModel, _>(RejectEveryReorder),
+        ViewSerializers::default().serializer::<write_rows::ActiveModel, _>(RejectEveryReorder),
     )
     .await;
 
@@ -269,9 +271,9 @@ async fn a_serializer_registered_for_another_entity_never_sees_this_write_set() 
     }
 
     let (schema, _database) = schema_with(
-        Serializers::default()
-            .register::<probes::ActiveModel, _>(FailIfCalled)
-            .register::<write_rows::ActiveModel, _>(RevisionIsPosition),
+        ViewSerializers::default()
+            .serializer::<probes::ActiveModel, _>(FailIfCalled)
+            .serializer::<write_rows::ActiveModel, _>(RevisionIsPosition),
     )
     .await;
 

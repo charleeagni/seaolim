@@ -15,6 +15,8 @@
 //! Guard, field-guard, save-hook, and watch behavior mirrors upstream. The
 //! SDL is pinned identical by `tests/hooked_mutations.rs`.
 
+use std::sync::Arc;
+
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection, EntityTrait, IntoActiveModel,
     Iterable, ModelTrait, PrimaryKeyToColumn, QueryFilter, TransactionTrait,
@@ -27,7 +29,8 @@ use seaography::{
 };
 
 use crate::serializer::{
-    capture_on_commit_row, deliver_on_commit, serializer_for, DefaultCallState, DefaultCreate,
+    capture_on_commit_row, deliver_on_commit, DefaultCallState, DefaultCreate, ViewId,
+    ViewSerializers,
 };
 use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
@@ -36,7 +39,7 @@ pub struct HookedCreateOneMutationBuilder {
 }
 
 impl HookedCreateOneMutationBuilder {
-    pub fn to_field<T, A>(&self) -> Field
+    pub(crate) fn to_field<T, A>(&self, view: ViewId, serializers: Arc<ViewSerializers>) -> Field
     where
         T: EntityTrait,
         <T as EntityTrait>::Model: Sync + IntoActiveModel<A>,
@@ -58,6 +61,8 @@ impl HookedCreateOneMutationBuilder {
             TypeRef::named_nn(entity_object_builder.basic_type_name::<T>()),
             move |ctx| {
                 let object_name = object_name.clone();
+                let serializers = serializers.clone();
+                let view = view.clone();
                 FieldFuture::new(async move {
                     if let GuardAction::Block(reason) =
                         hooks.entity_guard(&ctx, &object_name, OperationType::Create)
@@ -93,8 +98,11 @@ impl HookedCreateOneMutationBuilder {
 
                     // The save hook captures signal rows; every abort from
                     // here to commit must discard them (`crate::signals`).
-                    let result =
-                        crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                    let result = crate::signals::discard_captured_rows_on_error(
+                        &view,
+                        &ctx,
+                        &object_name,
+                        async {
                             if let GuardAction::Block(reason) = hooks.before_active_model_save(
                                 &ctx,
                                 &object_name,
@@ -107,7 +115,7 @@ impl HookedCreateOneMutationBuilder {
                                 ));
                             }
 
-                            let serializer = serializer_for::<A>(&ctx);
+                            let serializer = serializers.get::<A>();
                             if let Some(serializer) = serializer {
                                 if let Err(reason) = serializer.validate(&mut active_model, None) {
                                     return Err(guard_error(
@@ -121,6 +129,8 @@ impl HookedCreateOneMutationBuilder {
                                 active_model: &mut active_model,
                             }];
                             if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
+                                &serializers,
+                                &view,
                                 &ctx,
                                 &object_name,
                                 OperationType::Create,
@@ -181,17 +191,31 @@ impl HookedCreateOneMutationBuilder {
                             }
 
                             if persisted {
-                                capture_on_commit_row::<A>(&ctx, &object_name, &result);
+                                capture_on_commit_row::<A>(
+                                    &serializers,
+                                    &view,
+                                    &ctx,
+                                    &object_name,
+                                    &result,
+                                );
                             }
                             transaction.commit().await?;
                             Ok(result)
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
 
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Create)
                         .await;
-                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Create).await;
+                    deliver_on_commit::<A>(
+                        &serializers,
+                        &view,
+                        &ctx,
+                        &object_name,
+                        OperationType::Create,
+                    )
+                    .await;
 
                     Ok(Some(FieldValue::owned_any(result)))
                 })
@@ -207,13 +231,16 @@ impl HookedCreateOneMutationBuilder {
 /// Register the hooked create-one mutation for an entity registered with
 /// `mutation: false`. Output/input support types are added only if a prior
 /// registrar has not already pushed them.
-pub fn register_hooked_create_one<T, A>(builder: &mut Builder)
+pub fn register_hooked_create_one<T, A>(builder: &mut Builder, serializers: ViewSerializers)
 where
     T: EntityTrait,
     <T as EntityTrait>::Model: Sync + IntoActiveModel<A>,
     A: ActiveModelTrait<Entity = T> + sea_orm::ActiveModelBehavior + Send + 'static,
 {
     let context = builder.context;
+    let field_name = EntityCreateOneMutationBuilder { context }.type_name::<T>();
+    let view = ViewId::from(field_name);
+    let serializers = Arc::new(serializers);
     crate::generated_mutations::push_output_once(
         builder,
         EntityObjectBuilder { context }.to_basic_object::<T>(),
@@ -224,5 +251,5 @@ where
     );
     builder
         .mutations
-        .push(HookedCreateOneMutationBuilder { context }.to_field::<T, A>());
+        .push(HookedCreateOneMutationBuilder { context }.to_field::<T, A>(view, serializers));
 }

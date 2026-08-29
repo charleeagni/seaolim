@@ -9,9 +9,10 @@ mod app;
 
 use app::access::Caller;
 use app::entities::{agent_runs, run_status};
-use app::schema::{build_schema, open_database, seed_configuration, serializers};
+use app::schema::{build_schema, open_database, seed_configuration};
 use app::serializers::LifecycleLog;
 use app::tmux::FakeTmuxLauncher;
+use app::views::launch_agent_run;
 use sea_orm::{ActiveValue::Set, DatabaseConnection, EntityTrait};
 use seaography::async_graphql::{self, dynamic::Schema, Request};
 use seaolim::SignalBuffer;
@@ -31,7 +32,7 @@ async fn setup(name: &str) -> (Schema, FakeTmuxLauncher, DatabaseConnection) {
     let schema = build_schema(
         database.clone(),
         launcher.clone(),
-        serializers(LifecycleLog::default()),
+        launch_agent_run::bindings(LifecycleLog::default()),
     );
     (schema, launcher, database)
 }
@@ -75,7 +76,11 @@ async fn scenario_1_a_successful_launch_returns_the_settled_running_run() {
     assert_eq!(run["status"], "running");
     assert_eq!(run["tmuxId"], "tmux-1");
     assert_eq!(
-        (run["provider"].clone(), run["model"].clone(), run["effort"].clone()),
+        (
+            run["provider"].clone(),
+            run["model"].clone(),
+            run["effort"].clone()
+        ),
         ("anthropic".into(), "opus".into(), "HIGH".into()),
         "the run must carry the configuration snapshot (effort display-converted)"
     );
@@ -104,7 +109,10 @@ async fn scenario_2_a_tmux_failure_is_a_durable_failed_run_and_a_graphql_success
     let run = &data["launchAgentRun"];
     assert_eq!(run["status"], "failed");
     assert_eq!(run["tmuxId"], serde_json::Value::Null);
-    assert_eq!(run["failureReason"], "tmux refused the session (reason sanitized)");
+    assert_eq!(
+        run["failureReason"],
+        "tmux refused the session (reason sanitized)"
+    );
 
     let stored = stored_runs(&database).await;
     assert_eq!(stored.len(), 1, "exactly one run row");
@@ -198,7 +206,10 @@ async fn scenario_5_a_validate_rejection_on_the_create_stage_makes_no_write_and_
         response.errors[0].message
     );
 
-    assert!(stored_runs(&database).await.is_empty(), "the create stage rolled back");
+    assert!(
+        stored_runs(&database).await.is_empty(),
+        "the create stage rolled back"
+    );
     assert!(launcher.calls().is_empty(), "no launcher call");
 }
 
@@ -252,12 +263,18 @@ async fn argument_parsing_rejects_absent_and_mistyped_input_before_any_write() {
                 .data(SignalBuffer::default()),
         )
         .await;
-    assert!(!absent.errors.is_empty(), "a missing required argument must fail");
+    assert!(
+        !absent.errors.is_empty(),
+        "a missing required argument must fail"
+    );
 
     let mistyped = launch(&schema, "not-a-number", "claude --loop").await;
     assert_eq!(mistyped.errors.len(), 1);
     let error = serde_json::to_value(&mistyped.errors[0]).expect("serialize error");
-    assert_eq!(error["extensions"]["field"], serde_json::json!("launchConfigurationId"));
+    assert_eq!(
+        error["extensions"]["field"],
+        serde_json::json!("launchConfigurationId")
+    );
 
     assert!(stored_runs(&database).await.is_empty(), "no run row");
     assert!(launcher.calls().is_empty(), "no launcher call");

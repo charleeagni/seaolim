@@ -17,6 +17,23 @@ successful GraphQL result), a configuration edit that leaves history
 untouched, what the fake tmux launcher observed, and the serializer
 lifecycle each stage ran.
 
+## View layout
+
+Each mutation view owns its binding table. The two configuration views reuse
+one rule from `app/serializers`, while the action keeps its serializer beside
+the action code.
+
+```text
+app/
+  views/
+    create_launch_configuration/mod.rs
+    update_launch_configuration/mod.rs
+    launch_agent_run/
+      mod.rs
+      serializer.rs
+  serializers/mod.rs
+```
+
 ## Schema excerpt
 
 ```graphql

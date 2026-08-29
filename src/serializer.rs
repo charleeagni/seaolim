@@ -1,14 +1,13 @@
-//! The per-entity serializer object (CDN-4): one object, in one file, that
-//! owns an entity's data contract, structured verbatim after Django REST
-//! Framework's serializer.
+//! View-scoped serializer objects, structured after Django REST Framework's
+//! serializer.
 //!
 //! Slots: per-row `validate()`, the persistence owners `create()`/`update()`
 //! with a callable default, list-level [`Serializer::validate_list`] over the
 //! complete write set, and post-commit [`Serializer::on_commit`]. The hooked
-//! builders and the restricted mutations drive their writes through the
-//! entity's registered [`Serializer`]; entities without one keep the plain
-//! write path. Registration is schema data ([`Serializers`]), so a
-//! registered serializer never changes the SDL.
+//! builders and restricted mutations drive their writes through the
+//! [`Serializer`] bound for that mutation view and model. A model without a
+//! binding in the current view keeps the plain write path. Bindings never
+//! change the SDL.
 //!
 //! # The callable default and the forgotten-default-call guardrail
 //!
@@ -80,9 +79,9 @@ where
     }
 }
 
-/// One entity's data contract, DRF serializer shaped. Implement it once per
-/// entity, in the entity's own file, and register it with [`Serializers`].
-/// `A` is the entity's SeaORM `ActiveModel`.
+/// One view's data contract for a model, shaped like a DRF serializer. Bind
+/// it to a mutation view with [`ViewSerializers::serializer`]. `A` is the
+/// model's SeaORM `ActiveModel`.
 ///
 /// Slot names are DRF's verbatim (`validate`, `create`, `update`); the one
 /// Rust-forced deviation is that the default persistence arrives as an
@@ -290,21 +289,35 @@ default_handle!(
     "Perform the standard update and return the row as saved."
 );
 
-/// Registry mapping each entity to its one serializer. Build it once and
-/// attach it to the schema with `.data(serializers)`; the hooked builders
-/// look their entity up per mutation. Registering a serializer never
-/// changes the SDL.
+/// Identity of one registered mutation view. The value is the GraphQL field
+/// name and is created only by crate registrars.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ViewId(Arc<str>);
+
+impl From<&str> for ViewId {
+    fn from(value: &str) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+impl From<String> for ViewId {
+    fn from(value: String) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
+/// Serializer bindings for one registered mutation view. Pass a separate
+/// table to each registrar. Bindings do not affect the generated SDL.
 #[derive(Default)]
-pub struct Serializers {
+pub struct ViewSerializers {
     by_active_model: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
 }
 
-impl Serializers {
-    /// Register `serializer` as the one serializer for the entity whose
-    /// `ActiveModel` is `A`. A later registration for the same entity
-    /// replaces the earlier one: an entity has exactly one serializer,
-    /// never a composition.
-    pub fn register<A, S>(mut self, serializer: S) -> Self
+impl ViewSerializers {
+    /// Bind `serializer` to the model whose `ActiveModel` is `A` for the
+    /// view that receives this table. A later binding for the same model in
+    /// this table replaces the earlier binding.
+    pub fn serializer<A, S>(mut self, serializer: S) -> Self
     where
         A: ActiveModelTrait + ActiveModelBehavior + Send + 'static,
         ModelOf<A>: IntoActiveModel<A> + Sync,
@@ -327,25 +340,20 @@ impl Serializers {
             .downcast_ref::<Box<dyn Serializer<A>>>()
             .map(AsRef::as_ref)
     }
-}
 
-/// Look up the entity's serializer from request data, if any is registered.
-pub(crate) fn serializer_for<'a, A>(
-    ctx: &'a seaography::async_graphql::dynamic::ResolverContext<'_>,
-) -> Option<&'a dyn Serializer<A>>
-where
-    A: ActiveModelTrait + ActiveModelBehavior + Send + 'static,
-    ModelOf<A>: IntoActiveModel<A> + Sync,
-{
-    ctx.data_opt::<Serializers>()?.get::<A>()
+    pub(crate) fn is_empty(&self) -> bool {
+        self.by_active_model.is_empty()
+    }
 }
 
 /// Capture one persisted row for [`Serializer::on_commit`] delivery. Runs
 /// pre-commit, inside the builders' fallible span, so the signal-buffer
 /// discard hygiene drops the row on every abort path and an aborted
-/// mutation never reaches `on_commit`. No-op without a registered
-/// serializer or a per-request [`SignalBuffer`].
+/// mutation never reaches `on_commit`. No-op without a serializer binding
+/// for the model or a per-request [`SignalBuffer`].
 pub(crate) fn capture_on_commit_row<A>(
+    bindings: &ViewSerializers,
+    view: &ViewId,
     ctx: &seaography::async_graphql::dynamic::ResolverContext<'_>,
     entity: &str,
     row: &ModelOf<A>,
@@ -353,17 +361,19 @@ pub(crate) fn capture_on_commit_row<A>(
     A: ActiveModelTrait + ActiveModelBehavior + Send + 'static,
     ModelOf<A>: IntoActiveModel<A> + Send + Sync,
 {
-    if serializer_for::<A>(ctx).is_none() {
+    if bindings.get::<A>().is_none() {
         return;
     }
     if let Ok(buffer) = ctx.data::<SignalBuffer>() {
-        buffer.capture_committed_model(entity, Arc::new(row.clone()));
+        buffer.capture_committed_model(view, entity, Arc::new(row.clone()));
     }
 }
 
 /// Drain the entity's captured rows after commit and call the serializer's
 /// [`Serializer::on_commit`] once per row, in persistence order.
 pub(crate) async fn deliver_on_commit<A>(
+    bindings: &ViewSerializers,
+    view: &ViewId,
     ctx: &seaography::async_graphql::dynamic::ResolverContext<'_>,
     entity: &str,
     action: OperationType,
@@ -371,15 +381,78 @@ pub(crate) async fn deliver_on_commit<A>(
     A: ActiveModelTrait + ActiveModelBehavior + Send + 'static,
     ModelOf<A>: IntoActiveModel<A> + Sync,
 {
-    let Some(serializer) = serializer_for::<A>(ctx) else {
+    let Some(serializer) = bindings.get::<A>() else {
         return;
     };
     let Ok(buffer) = ctx.data::<SignalBuffer>() else {
         return;
     };
-    for row in buffer.drain_committed_models(entity) {
+    for row in buffer.drain_committed_models(view, entity) {
         if let Some(row) = row.downcast_ref::<ModelOf<A>>() {
             serializer.on_commit(action, row).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sea_orm::Set;
+
+    use super::*;
+
+    mod widgets {
+        use sea_orm::entity::prelude::*;
+
+        #[derive(Clone, Debug, PartialEq, DeriveEntityModel)]
+        #[sea_orm(table_name = "serializer_registry_widgets")]
+        pub struct Model {
+            #[sea_orm(primary_key)]
+            pub id: i32,
+        }
+
+        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
+        pub enum Relation {}
+
+        impl ActiveModelBehavior for ActiveModel {}
+    }
+
+    struct SetId(i32);
+
+    impl Serializer<widgets::ActiveModel> for SetId {
+        fn validate(
+            &self,
+            row: &mut widgets::ActiveModel,
+            _old_row: Option<&widgets::Model>,
+        ) -> Result<(), String> {
+            row.id = Set(self.0);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn view_id_is_the_opaque_field_name() {
+        assert_eq!(
+            ViewId::from("updateWidget"),
+            ViewId::from(String::from("updateWidget"))
+        );
+    }
+
+    #[test]
+    fn later_model_binding_replaces_the_earlier_one() {
+        let bindings = ViewSerializers::default();
+        assert!(bindings.is_empty());
+
+        let bindings = bindings
+            .serializer::<widgets::ActiveModel, _>(SetId(1))
+            .serializer::<widgets::ActiveModel, _>(SetId(2));
+        assert!(!bindings.is_empty());
+
+        let mut row = <widgets::ActiveModel as Default>::default();
+        bindings
+            .get::<widgets::ActiveModel>()
+            .expect("widget serializer is bound")
+            .validate(&mut row, None)
+            .expect("serializer accepts the row");
+        assert_eq!(row.id, Set(2));
     }
 }

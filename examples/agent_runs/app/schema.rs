@@ -4,18 +4,21 @@
 //! create/update builders; `AgentRun` gets no generated bundle at all — its
 //! only write path is the `launchAgentRun` action.
 
-use sea_orm::{ActiveValue::Set, ConnectionTrait, Database, DatabaseConnection, EntityTrait, Schema};
+use sea_orm::{
+    ActiveValue::Set, ConnectionTrait, Database, DatabaseConnection, EntityTrait, Schema,
+};
 use seaography::{async_graphql, Builder, OperationType};
 use seaolim::{
     id_argument, register_action, register_hooked_create_one, register_hooked_update,
-    string_argument, ActionField, Serializers,
+    string_argument, ActionField, ViewSerializers,
 };
 
 use super::access::{CONTEXT, LAUNCH_AGENT_RUN};
 use super::entities::{agent_runs, launch_configurations};
-use super::launch_action::LaunchAgentRun;
-use super::serializers::{AgentRunSerializer, LaunchConfigurationSerializer, LifecycleLog};
 use super::tmux::FakeTmuxLauncher;
+use super::views::{
+    create_launch_configuration, launch_agent_run::LaunchAgentRun, update_launch_configuration,
+};
 
 /// Open a named shared-cache in-memory SQLite database twice: the schema's
 /// connection and an independent one for the launcher's commit check. Both
@@ -58,29 +61,24 @@ pub async fn seed_configuration(
     .expect("seed configuration");
 }
 
-/// The example's serializer registry, sharing one lifecycle log.
-pub fn serializers(log: LifecycleLog) -> Serializers {
-    Serializers::default()
-        .register::<agent_runs::ActiveModel, _>(AgentRunSerializer { log })
-        .register::<launch_configurations::ActiveModel, _>(LaunchConfigurationSerializer)
-}
-
 /// Build the example schema. The published mutations are exactly:
 /// `launchConfigurationsCreateOne`, `launchConfigurationsUpdate`, and
 /// `launchAgentRun`.
 pub fn build_schema(
     database: DatabaseConnection,
     launcher: FakeTmuxLauncher,
-    serializers: Serializers,
+    bindings: ViewSerializers,
 ) -> async_graphql::dynamic::Schema {
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, launch_configurations, mutation: false);
     seaography::register_entity!(builder, agent_runs, mutation: false);
     register_hooked_create_one::<launch_configurations::Entity, launch_configurations::ActiveModel>(
         &mut builder,
+        create_launch_configuration::bindings(),
     );
     register_hooked_update::<launch_configurations::Entity, launch_configurations::ActiveModel>(
         &mut builder,
+        update_launch_configuration::bindings(),
     );
     register_action::<agent_runs::Entity, _>(
         &mut builder,
@@ -88,11 +86,11 @@ pub fn build_schema(
             .argument(id_argument("launchConfigurationId"))
             .argument(string_argument("command")),
         LaunchAgentRun,
+        bindings,
     );
     builder
         .schema_builder()
         .data(database)
-        .data(serializers)
         .data(launcher)
         .finish()
         .expect("build agent_runs schema")

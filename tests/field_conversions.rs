@@ -15,7 +15,7 @@ use seaography::{
     async_graphql::dynamic::FieldValue, Builder, BuilderContext, ColumnOptions, EntityColumnId,
     OperationType, SeaographyError,
 };
-use seaolim::{register_hooked_create_one, Serializer, Serializers, SignalBuffer};
+use seaolim::{register_hooked_create_one, Serializer, SignalBuffer, ViewSerializers};
 
 /// Suffixes `::in` on the way into the database and `::out` on the way back
 /// to GraphQL, so each direction's application is visible in isolation.
@@ -80,11 +80,13 @@ async fn input_and_output_conversions_are_honored_on_the_serializer_write_path()
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
-    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
+    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        ViewSerializers::default().serializer::<probes::ActiveModel, _>(serializer),
+    );
     let schema = builder
         .schema_builder()
         .data(database.clone())
-        .data(Serializers::default().register::<probes::ActiveModel, _>(serializer))
         .finish()
         .expect("build conversion schema");
 

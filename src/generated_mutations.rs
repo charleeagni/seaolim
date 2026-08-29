@@ -7,6 +7,8 @@
 //! honor, keeping the rest of the bundle — resolvers, guards, filters,
 //! codecs, lifecycle hooks — untouched.
 
+use std::sync::Arc;
+
 use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
 use seaography::{
     async_graphql::dynamic::{InputObject, Object},
@@ -14,6 +16,12 @@ use seaography::{
     EntityDeleteMutationBuilder, EntityInputBuilder, EntityObjectBuilder,
     EntityUpdateMutationBuilder,
 };
+
+use crate::hooked_create_batch_mutation::HookedCreateBatchMutationBuilder;
+use crate::hooked_create_one_mutation::HookedCreateOneMutationBuilder;
+use crate::hooked_delete_mutation::HookedDeleteMutationBuilder;
+use crate::hooked_update_mutation::HookedUpdateMutationBuilder;
+use crate::serializer::{ViewId, ViewSerializers};
 
 /// Push an output type unless a prior registrar already added it, so
 /// generated and hooked registrars can be combined per entity in any mix.
@@ -70,10 +78,14 @@ impl GeneratedMutations {
 /// Register selected fields from Seaography's generated mutation bundle.
 ///
 /// The entity itself must already be registered with `mutation: false`. This
-/// function only assembles Seaography's public builders; its generated
-/// resolvers, guards, filters, codecs, and lifecycle hooks remain unchanged.
-pub fn register_generated_mutations<T, A>(builder: &mut Builder, mutations: GeneratedMutations)
-where
+/// keeps Seaography's upstream fields when `serializers` is empty. With any
+/// binding, it substitutes SDL-identical hooked fields so the selected
+/// serializer lifecycle runs.
+pub fn register_generated_mutations<T, A>(
+    builder: &mut Builder,
+    mutations: GeneratedMutations,
+    serializers: ViewSerializers,
+) where
     T: EntityTrait,
     T::Model: Sync + IntoActiveModel<A>,
     A: ActiveModelTrait<Entity = T> + sea_orm::ActiveModelBehavior + Send + 'static,
@@ -96,24 +108,54 @@ where
         push_input_once(builder, input_builder.update_input_object::<T>());
     }
 
+    if serializers.is_empty() {
+        if mutations.create_one {
+            builder
+                .mutations
+                .push(EntityCreateOneMutationBuilder { context }.to_field::<T, A>());
+        }
+        if mutations.create_batch {
+            builder
+                .mutations
+                .push(EntityCreateBatchMutationBuilder { context }.to_field::<T, A>());
+        }
+        if mutations.update {
+            builder
+                .mutations
+                .push(EntityUpdateMutationBuilder { context }.to_field::<T, A>());
+        }
+        if mutations.delete {
+            builder
+                .mutations
+                .push(EntityDeleteMutationBuilder { context }.to_field::<T, A>());
+        }
+        return;
+    }
+
+    let serializers = Arc::new(serializers);
     if mutations.create_one {
-        builder
-            .mutations
-            .push(EntityCreateOneMutationBuilder { context }.to_field::<T, A>());
+        let view = ViewId::from(EntityCreateOneMutationBuilder { context }.type_name::<T>());
+        builder.mutations.push(
+            HookedCreateOneMutationBuilder { context }.to_field::<T, A>(view, serializers.clone()),
+        );
     }
     if mutations.create_batch {
-        builder
-            .mutations
-            .push(EntityCreateBatchMutationBuilder { context }.to_field::<T, A>());
+        let view = ViewId::from(EntityCreateBatchMutationBuilder { context }.type_name::<T>());
+        builder.mutations.push(
+            HookedCreateBatchMutationBuilder { context }
+                .to_field::<T, A>(view, serializers.clone()),
+        );
     }
     if mutations.update {
-        builder
-            .mutations
-            .push(EntityUpdateMutationBuilder { context }.to_field::<T, A>());
+        let view = ViewId::from(EntityUpdateMutationBuilder { context }.type_name::<T>());
+        builder.mutations.push(
+            HookedUpdateMutationBuilder { context }.to_field::<T, A>(view, serializers.clone()),
+        );
     }
     if mutations.delete {
+        let view = ViewId::from(EntityDeleteMutationBuilder { context }.type_name::<T>());
         builder
             .mutations
-            .push(EntityDeleteMutationBuilder { context }.to_field::<T, A>());
+            .push(HookedDeleteMutationBuilder { context }.to_field::<T, A>(view, serializers));
     }
 }

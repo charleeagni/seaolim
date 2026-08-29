@@ -22,6 +22,26 @@ publish only the mutations it supports.
 Seaolim does not replace reads, relations, filters, pagination, guards, or
 column codecs.
 
+## Bind serializers to views
+
+Each registrar receives a `ViewSerializers` table. The binding belongs to that
+GraphQL mutation field, so two views over the same model can enforce different
+rules.
+
+```rust
+use seaolim::{register_hooked_update, ViewSerializers};
+
+register_hooked_update::<todos::Entity, todos::ActiveModel>(
+    &mut builder,
+    ViewSerializers::default()
+        .serializer::<todos::ActiveModel, _>(UpdateTodoSerializer),
+);
+```
+
+Pass `ViewSerializers::default()` when a view needs the plain write path. Do
+not put serializer bindings in schema or request data. An unbound view never
+falls back to a serializer attached to another view.
+
 ## Actions: the supported custom-command path
 
 A command that does not fit one generated or restricted write — validate,
@@ -56,12 +76,15 @@ creates a second row and a second external session.
   that motivated the library.
 - [ADR 0001](docs/adr/0001-hook-composition-strategy.md) records the transaction
   and hook-composition decisions.
-- [Serializer specification](docs/specs/CDN-4-serializers.md) defines the full
-  serializer contract and its guardrails.
+- [Serializer lifecycle specification](docs/specs/CDN-4-serializers.md) defines
+  the slots and persistence guardrails. [CDN-5](docs/specs/CDN-5-view-scoped-serializers.md)
+  defines view-scoped selection.
 - [Actions specification](docs/specs/CDN-3-custom-command-actions.md) defines
   the action registrar, `ActionContext`, and the staged-commit contract.
 - [agent_runs example](examples/agent_runs/README.md) is the runnable
   reference action, with the Django/DRF mapping table.
+- [ADR 0004](docs/adr/0004-serializer-selection-is-view-scoped-and-breaking.md)
+  records the breaking view-scoped binding decision.
 
 The tests are executable examples. Start with
 [`tests/serializers.rs`](tests/serializers.rs),

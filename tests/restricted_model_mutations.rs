@@ -12,7 +12,7 @@ use seaography::{
 };
 use seaolim::{
     register_restricted_model_mutation, string_argument, ModelWrite, PreparedModelWrite,
-    RestrictedModelMutation, RestrictedMutationField, Serializer, Serializers, SignalBuffer,
+    RestrictedModelMutation, RestrictedMutationField, Serializer, SignalBuffer, ViewSerializers,
 };
 
 static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
@@ -102,14 +102,12 @@ async fn restricted_builder_owns_the_resolver_and_preserves_a_flat_field() {
         RestrictedMutationField::new("create_probe", OperationType::Create)
             .argument(string_argument("value")),
         CreateProbe,
+        ViewSerializers::default()
+            .serializer::<probes::ActiveModel, _>(ObserveCommits { seen: seen.clone() }),
     );
     let schema = builder
         .schema_builder()
         .data(database)
-        .data(
-            Serializers::default()
-                .register::<probes::ActiveModel, _>(ObserveCommits { seen: seen.clone() }),
-        )
         .finish()
         .expect("build restricted schema");
 
@@ -128,8 +126,10 @@ async fn restricted_builder_owns_the_resolver_and_preserves_a_flat_field() {
 
 #[tokio::test]
 async fn restricted_insert_enforces_the_create_entity_filter() {
-    let mut context = BuilderContext::default();
-    context.hooks = LifecycleHooks::new(ProbeScope);
+    let context = BuilderContext {
+        hooks: LifecycleHooks::new(ProbeScope),
+        ..Default::default()
+    };
     let context = Box::leak(Box::new(context));
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(context, database.clone());
@@ -139,6 +139,7 @@ async fn restricted_insert_enforces_the_create_entity_filter() {
         RestrictedMutationField::new("create_probe", OperationType::Create)
             .argument(string_argument("value")),
         CreateProbe,
+        ViewSerializers::default(),
     );
     let schema = builder
         .schema_builder()
@@ -185,6 +186,7 @@ async fn restricted_delete_can_preserve_a_boolean_success_contract() {
                 ),
             )),
         DeleteProbe,
+        ViewSerializers::default(),
     );
     let schema = builder
         .schema_builder()

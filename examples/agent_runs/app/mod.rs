@@ -8,7 +8,7 @@
 
 pub mod access;
 pub mod entities;
-pub mod launch_action;
 pub mod schema;
 pub mod serializers;
 pub mod tmux;
+pub mod views;

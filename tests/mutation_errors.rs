@@ -15,8 +15,7 @@ fn mutation_error_without_extensions_stays_bare() {
 
 #[test]
 fn extension_attaches_key_and_value() {
-    let error = mutation_error("outcome update failed")
-        .extension(error_keys::AGENT_RUN_ID, 42);
+    let error = mutation_error("outcome update failed").extension(error_keys::AGENT_RUN_ID, 42);
     let extensions = error.extensions.expect("extensions must be set");
     assert_eq!(
         extensions.get("agent_run_id"),

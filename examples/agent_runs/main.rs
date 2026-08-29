@@ -8,9 +8,10 @@
 mod app;
 
 use app::access::Caller;
-use app::schema::{build_schema, open_database, seed_configuration, serializers};
+use app::schema::{build_schema, open_database, seed_configuration};
 use app::serializers::LifecycleLog;
 use app::tmux::FakeTmuxLauncher;
+use app::views::launch_agent_run;
 use seaography::async_graphql::Request;
 use seaolim::SignalBuffer;
 
@@ -30,9 +31,14 @@ async fn main() {
     seed_configuration(&database, 1, 1, "anthropic", "opus", "high").await;
     let launcher = FakeTmuxLauncher::new(verify);
     let log = LifecycleLog::default();
-    let schema = build_schema(database, launcher.clone(), serializers(log.clone()));
+    let schema = build_schema(
+        database,
+        launcher.clone(),
+        launch_agent_run::bindings(log.clone()),
+    );
 
-    let run_fields = "{ id status tmuxId provider model effort failureReason startedAt lastUpdatedAt }";
+    let run_fields =
+        "{ id status tmuxId provider model effort failureReason startedAt lastUpdatedAt }";
 
     println!("== launch (succeeds; two committed stages) ==");
     let response = schema
@@ -40,7 +46,10 @@ async fn main() {
             r#"mutation {{ launchAgentRun(launchConfigurationId: "1", command: "claude --loop") {run_fields} }}"#
         )))
         .await;
-    println!("{}", serde_json::to_string_pretty(&response).expect("serialize response"));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).expect("serialize response")
+    );
 
     println!("\n== launch (tmux fails; the attempt stays durable) ==");
     let response = schema
@@ -48,7 +57,10 @@ async fn main() {
             r#"mutation {{ launchAgentRun(launchConfigurationId: "1", command: "claude --fail-launch") {run_fields} }}"#
         )))
         .await;
-    println!("{}", serde_json::to_string_pretty(&response).expect("serialize response"));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).expect("serialize response")
+    );
 
     println!("\n== edit the configuration; historical runs keep their snapshot ==");
     let response = schema
@@ -56,13 +68,19 @@ async fn main() {
             r#"mutation { launchConfigurationsUpdate(data: { model: "sonnet" }, filter: { id: { eq: 1 } }) { id model } }"#,
         ))
         .await;
-    println!("{}", serde_json::to_string_pretty(&response).expect("serialize response"));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).expect("serialize response")
+    );
     let response = schema
         .execute(authorized_request(
             r#"query { agentRuns { nodes { id model status } } }"#,
         ))
         .await;
-    println!("{}", serde_json::to_string_pretty(&response).expect("serialize response"));
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&response).expect("serialize response")
+    );
 
     println!("\n== what the external system saw ==");
     for call in launcher.calls() {

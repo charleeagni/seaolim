@@ -2,9 +2,8 @@
 //! orchestration is one application-authored async function — Seaolim's
 //! view, in DRF's exact sense. The function receives an
 //! [`ActionContext`](crate::ActionContext) and never a SeaORM connection or
-//! transaction; every write it makes goes through the entity's registered
-//! [`Serializer`](crate::Serializer) as an independently committed stage
-//! (ADR 0002).
+//! transaction; every write it makes goes through the serializer this action
+//! bound for the model as an independently committed stage (ADR 0002).
 //!
 //! Registration builds a dynamic mutation field with the declared arguments
 //! and the entity's existing output object — entity-direct, non-null by
@@ -24,6 +23,7 @@ use seaography::{
 };
 
 use crate::action_context::ActionContext;
+use crate::serializer::{ViewId, ViewSerializers};
 
 tokio::task_local! {
     static CURRENT_ACTION: Arc<str>;
@@ -127,8 +127,12 @@ where
 /// Unless [`ActionField::hook_owns_authorization`] was chosen, the entity
 /// guard for `field.action` runs before the action function is invoked —
 /// with [`CurrentAction`] already readable.
-pub fn register_action<T, H>(builder: &mut Builder, field: ActionField, action: H)
-where
+pub fn register_action<T, H>(
+    builder: &mut Builder,
+    field: ActionField,
+    action: H,
+    serializers: ViewSerializers,
+) where
     T: EntityTrait,
     T::Model: Sync,
     H: Action<T> + 'static,
@@ -150,12 +154,16 @@ where
     let operation = field.action;
     let hook_owns_authorization = field.hook_owns_authorization;
     let action = Arc::new(action);
+    let view = ViewId::from(field.name.as_str());
+    let serializers = Arc::new(serializers);
     let action_name: Arc<str> = Arc::from(field.name.as_str());
     let hooks = &context.hooks;
 
     let mut graphql_field = Field::new(field.name.clone(), output_type, move |ctx| {
         let object_name = object_name.clone();
         let action = action.clone();
+        let view = view.clone();
+        let serializers = serializers.clone();
         let action_name = action_name.clone();
         FieldFuture::new(CurrentAction::scope(action_name, async move {
             if !hook_owns_authorization {
@@ -165,7 +173,7 @@ where
                     return Err(guard_error(reason, "Entity guard triggered."));
                 }
             }
-            let mut action_ctx = ActionContext::new(&ctx, context);
+            let mut action_ctx = ActionContext::new(&ctx, context, view, serializers);
             let model = action.execute(&mut action_ctx).await?;
             Ok(model.map(FieldValue::owned_any))
         }))

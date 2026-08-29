@@ -12,9 +12,10 @@ use std::sync::LazyLock;
 
 use app::access::{effort_display_options, Caller};
 use app::entities::{agent_runs, launch_configurations, run_status};
-use app::schema::{build_schema, open_database, seed_configuration, serializers};
+use app::schema::{build_schema, open_database, seed_configuration};
 use app::serializers::LifecycleLog;
 use app::tmux::FakeTmuxLauncher;
+use app::views::launch_agent_run;
 use sea_orm::{DatabaseConnection, EntityTrait};
 use seaography::{
     async_graphql::{self, dynamic::Schema, Request},
@@ -36,7 +37,7 @@ async fn setup(name: &str) -> (Schema, LifecycleLog, DatabaseConnection) {
     let schema = build_schema(
         database.clone(),
         FakeTmuxLauncher::new(verify),
-        serializers(log.clone()),
+        launch_agent_run::bindings(log.clone()),
     );
     (schema, log, database)
 }
@@ -119,19 +120,25 @@ async fn variant_schema(name: &str) -> (Schema, DatabaseConnection) {
     let (database, _verify) = open_database(name).await;
     let mut builder = Builder::new(&VARIANT_CONTEXT, database.clone());
     seaography::register_entity!(builder, agent_runs, mutation: false);
-    register_hooked_create_one::<agent_runs::Entity, agent_runs::ActiveModel>(&mut builder);
-    register_hooked_update::<agent_runs::Entity, agent_runs::ActiveModel>(&mut builder);
+    register_hooked_create_one::<agent_runs::Entity, agent_runs::ActiveModel>(
+        &mut builder,
+        launch_agent_run::bindings(LifecycleLog::default()),
+    );
+    register_hooked_update::<agent_runs::Entity, agent_runs::ActiveModel>(
+        &mut builder,
+        launch_agent_run::bindings(LifecycleLog::default()),
+    );
     let schema = builder
         .schema_builder()
         .data(database.clone())
-        .data(serializers(LifecycleLog::default()))
         .finish()
         .expect("build variant agent_runs schema");
     (schema, database)
 }
 
 #[tokio::test]
-async fn scenario_9_a_column_conversion_round_trips_identically_through_action_and_hooked_builder() {
+async fn scenario_9_a_column_conversion_round_trips_identically_through_action_and_hooked_builder()
+{
     // Through the action: the snapshot stores effort as seeded and the
     // response formats it through output_conversion.
     let (schema, _log, database) = setup("agent-runs-s9-action").await;
@@ -173,7 +180,10 @@ async fn scenario_9_a_column_conversion_round_trips_identically_through_action_a
         .expect("run exists")
         .effort;
 
-    assert_eq!(action_stored, "high", "the database holds the canonical value");
+    assert_eq!(
+        action_stored, "high",
+        "the database holds the canonical value"
+    );
     assert_eq!(
         action_stored, hooked_stored,
         "both write paths must store the identical converted value"
@@ -223,7 +233,9 @@ async fn the_transition_rule_rejects_leaving_running_once_a_tmux_id_is_set() {
         .await;
     assert_eq!(leave.errors.len(), 1);
     assert!(
-        leave.errors[0].message.contains("cannot leave status \"running\""),
+        leave.errors[0]
+            .message
+            .contains("cannot leave status \"running\""),
         "the list-level validate owns the transition rule: {}",
         leave.errors[0].message
     );
@@ -232,7 +244,11 @@ async fn the_transition_rule_rejects_leaving_running_once_a_tmux_id_is_set() {
         .await
         .expect("read run")
         .expect("run exists");
-    assert_eq!(run.status, run_status::RUNNING, "the rejected stage rolled back");
+    assert_eq!(
+        run.status,
+        run_status::RUNNING,
+        "the rejected stage rolled back"
+    );
 }
 
 #[tokio::test]
@@ -255,7 +271,11 @@ async fn scenario_10_editing_the_configuration_leaves_historical_runs_unchanged(
         .expect("read run")
         .expect("run exists");
     assert_eq!(
-        (run.provider.as_str(), run.model.as_str(), run.effort.as_str()),
+        (
+            run.provider.as_str(),
+            run.model.as_str(),
+            run.effort.as_str()
+        ),
         ("anthropic", "opus", "high"),
         "the run keeps its launch-time snapshot"
     );

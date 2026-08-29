@@ -11,27 +11,40 @@ use std::sync::{Arc, LazyLock, Mutex};
 use common::{write_rows, write_rows_serializer::WriteRowsSerializer};
 use seaography::{async_graphql, Builder, BuilderContext};
 use seaolim::{
-    register_hooked_create_one, register_hooked_update, DefaultCreate, Serializer, Serializers,
+    register_hooked_create_one, register_hooked_update, DefaultCreate, Serializer, ViewSerializers,
 };
 
 static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
 
-async fn schema_with(serializers: Serializers) -> async_graphql::dynamic::Schema {
+async fn schema_with(
+    serializers: (ViewSerializers, ViewSerializers),
+) -> async_graphql::dynamic::Schema {
     let database = common::database_with_write_rows().await;
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, write_rows, mutation: false);
-    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
-    register_hooked_update::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
+    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(
+        &mut builder,
+        serializers.0,
+    );
+    register_hooked_update::<write_rows::Entity, write_rows::ActiveModel>(
+        &mut builder,
+        serializers.1,
+    );
     builder
         .schema_builder()
         .data(database)
-        .data(serializers)
         .finish()
         .expect("build serializer schema")
 }
 
-fn write_rows_serializers(serializer: WriteRowsSerializer) -> Serializers {
-    Serializers::default().register::<write_rows::ActiveModel, _>(serializer)
+fn write_rows_serializers<S>(serializer: S) -> (ViewSerializers, ViewSerializers)
+where
+    S: Serializer<write_rows::ActiveModel> + Clone + 'static,
+{
+    (
+        ViewSerializers::default().serializer::<write_rows::ActiveModel, _>(serializer.clone()),
+        ViewSerializers::default().serializer::<write_rows::ActiveModel, _>(serializer),
+    )
 }
 
 async fn create(
@@ -146,6 +159,7 @@ async fn validate_rejects_create_and_update_and_rolls_back() {
 
 /// A serializer that overrides only validate(): create and update fall back
 /// to the trait defaults, which call the callable default unchanged.
+#[derive(Clone)]
 struct ValidateOnly;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -164,9 +178,7 @@ impl Serializer<write_rows::ActiveModel> for ValidateOnly {
 
 #[tokio::test]
 async fn default_slots_persist_the_validated_row_unchanged() {
-    let schema =
-        schema_with(Serializers::default().register::<write_rows::ActiveModel, _>(ValidateOnly))
-            .await;
+    let schema = schema_with(write_rows_serializers(ValidateOnly)).await;
 
     let response = schema
         .execute(
@@ -184,6 +196,7 @@ async fn default_slots_persist_the_validated_row_unchanged() {
 
 /// The DRF classic: an override that never calls the default and returns a
 /// fabricated success. The guardrail must fail the mutation.
+#[derive(Clone)]
 struct ForgetsTheDefault;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -205,10 +218,7 @@ impl Serializer<write_rows::ActiveModel> for ForgetsTheDefault {
 
 #[tokio::test]
 async fn forgotten_default_call_fails_the_mutation_and_persists_nothing() {
-    let schema = schema_with(
-        Serializers::default().register::<write_rows::ActiveModel, _>(ForgetsTheDefault),
-    )
-    .await;
+    let schema = schema_with(write_rows_serializers(ForgetsTheDefault)).await;
 
     let response = create(&schema, 1).await;
     assert_eq!(response.errors.len(), 1);
@@ -229,6 +239,7 @@ async fn forgotten_default_call_fails_the_mutation_and_persists_nothing() {
 }
 
 /// The explicit escape hatch: deliberately persist nothing and say so.
+#[derive(Clone)]
 struct SkipsPersistence;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -251,10 +262,7 @@ impl Serializer<write_rows::ActiveModel> for SkipsPersistence {
 
 #[tokio::test]
 async fn explicit_skip_persistence_succeeds_and_persists_nothing() {
-    let schema = schema_with(
-        Serializers::default().register::<write_rows::ActiveModel, _>(SkipsPersistence),
-    )
-    .await;
+    let schema = schema_with(write_rows_serializers(SkipsPersistence)).await;
 
     let response = create(&schema, 1).await;
     assert!(response.errors.is_empty(), "{:?}", response.errors);
@@ -272,7 +280,9 @@ async fn explicit_skip_persistence_succeeds_and_persists_nothing() {
 
 #[tokio::test]
 async fn serializer_registration_does_not_change_sdl() {
-    let plain = schema_with(Serializers::default()).await.sdl();
+    let plain = schema_with((ViewSerializers::default(), ViewSerializers::default()))
+        .await
+        .sdl();
     let registered = schema_with(write_rows_serializers(WriteRowsSerializer::default()))
         .await
         .sdl();

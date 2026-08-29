@@ -4,15 +4,15 @@
 //! creates, row-less post-save events, and row hooks that cannot inspect a
 //! complete mutation write set. Each gap becomes one call here.
 //!
-//! - [`Serializer`] is the DRF-verbatim per-entity object owning the
-//!   entity's whole data contract: per-row `validate()`, persistence owners
+//! - [`Serializer`] is the DRF-shaped object bound per mutation view and
+//!   model. It owns per-row `validate()`, persistence owners
 //!   `create()`/`update()` wrapping a callable default, list-level
 //!   `validate_list()` over the complete write set, and post-commit
 //!   `on_commit()`. It is the only public way to declare data rules; the
 //!   old declaration sites (`ComposedHooks`, `ComposedWriteSetHooks`,
-//!   `WriteSetHook`, `Signals`) are internal machinery the serializer
-//!   compiles down to. Callers attach a fresh [`SignalBuffer`] per request
-//!   for `on_commit()` delivery.
+//!   `WriteSetHook`) are internal machinery the serializer compiles down to.
+//!   Callers attach a fresh [`SignalBuffer`] per request for `on_commit()`
+//!   delivery.
 //! - [`register_action`] publishes a custom command mutation whose
 //!   orchestration is one application-authored [`Action`] — Seaolim's view,
 //!   in DRF's sense. The action receives an [`ActionContext`]
@@ -24,7 +24,7 @@
 //!   generated mutation bundle.
 //! - [`register_hooked_create_one`], [`register_hooked_update`], and
 //!   [`register_hooked_delete`] are SDL-identical replacements that drive
-//!   each write through the entity's registered serializer, run
+//!   each write through the serializer bound for that view and model, run
 //!   `before_active_model_save` per row, and enforce `entity_filter` on
 //!   create.
 //! - [`register_restricted_model_mutation`] and
@@ -43,6 +43,7 @@ pub mod action_context;
 pub mod arguments;
 mod composed_hooks;
 pub mod generated_mutations;
+mod hooked_create_batch_mutation;
 pub mod hooked_create_one_mutation;
 pub mod hooked_delete_mutation;
 pub mod hooked_update_mutation;
@@ -69,5 +70,5 @@ pub use restricted_model_set_mutation::{
     register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
     RestrictedModelSetMutation,
 };
-pub use serializer::{DefaultCreate, DefaultUpdate, Serializer, Serializers, WriteSetEntry};
+pub use serializer::{DefaultCreate, DefaultUpdate, Serializer, ViewSerializers, WriteSetEntry};
 pub use signals::SignalBuffer;

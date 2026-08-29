@@ -12,7 +12,7 @@ use seaolim::{DefaultCreate, DefaultUpdate, Serializer};
 
 use super::write_rows;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct WriteRowsSerializer {
     /// Rows observed after the default call saved them, in save order.
     pub saved_rows: Arc<Mutex<Vec<write_rows::Model>>>,

@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use sea_orm::{
     entity::prelude::async_trait, ActiveValue, ColumnTrait, Condition, ConnectionTrait, Database,
-    DatabaseConnection, EntityTrait, Schema, Set,
+    DatabaseConnection, DatabaseTransaction, EntityTrait, Schema, Set,
 };
 use seaography::{
     async_graphql::{self, dynamic::ResolverContext},
@@ -16,8 +16,8 @@ use seaography::{
 };
 use seaolim::{
     error_keys, id_argument, mutation_error, register_action, register_hooked_create_one,
-    string_argument, Action, ActionContext, ActionField, CurrentAction, ErrorExtension, Serializer,
-    Serializers,
+    string_argument, Action, ActionContext, ActionField, CurrentAction, DefaultCreate,
+    ErrorExtension, Serializer, SignalBuffer, ViewSerializers, WriteSetEntry,
 };
 
 mod launch_configurations {
@@ -53,6 +53,21 @@ mod agent_runs {
         pub tmux_id: Option<String>,
         pub status: String,
         pub failure_reason: Option<String>,
+    }
+
+    impl ActiveModelBehavior for ActiveModel {}
+}
+
+mod sessions {
+    use sea_orm::entity::prelude::*;
+
+    #[sea_orm::model]
+    #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
+    #[sea_orm(table_name = "sessions")]
+    pub struct Model {
+        #[sea_orm(primary_key)]
+        pub id: i64,
+        pub agent_run_id: i64,
     }
 
     impl ActiveModelBehavior for ActiveModel {}
@@ -105,6 +120,8 @@ static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(|| {
     context
 });
 
+static ATTRIBUTION_CONTEXT: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
+
 /// Schema-data launcher standing in for tmux. Records every call; the
 /// command selects the outcome.
 #[derive(Clone, Default)]
@@ -145,6 +162,183 @@ impl Serializer<agent_runs::ActiveModel> for AgentRunSerializer {
             return Err("outcome settlement rejected".to_owned());
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct SlotLog(Arc<Mutex<Vec<String>>>);
+
+impl SlotLog {
+    fn record(&self, entry: impl Into<String>) {
+        self.0.lock().expect("slot log poisoned").push(entry.into());
+    }
+
+    fn entries(&self) -> Vec<String> {
+        self.0.lock().expect("slot log poisoned").clone()
+    }
+}
+
+struct RecordingAgentRunSerializer(SlotLog);
+
+#[async_trait::async_trait]
+impl Serializer<agent_runs::ActiveModel> for RecordingAgentRunSerializer {
+    fn validate(
+        &self,
+        _row: &mut agent_runs::ActiveModel,
+        _old_row: Option<&agent_runs::Model>,
+    ) -> Result<(), String> {
+        self.0.record("run.validate");
+        Ok(())
+    }
+
+    async fn validate_list(
+        &self,
+        _transaction: &DatabaseTransaction,
+        write_set: &mut [WriteSetEntry<'_, agent_runs::ActiveModel>],
+    ) -> Result<(), String> {
+        self.0
+            .record(format!("run.validate_list:{}", write_set.len()));
+        Ok(())
+    }
+
+    async fn create(
+        &self,
+        row: agent_runs::ActiveModel,
+        default_create: DefaultCreate<'_, agent_runs::ActiveModel>,
+    ) -> async_graphql::Result<agent_runs::Model> {
+        self.0.record("run.create");
+        default_create.call(row).await
+    }
+
+    async fn on_commit(&self, _action: OperationType, _row: &agent_runs::Model) {
+        self.0.record("run.on_commit");
+    }
+}
+
+struct RecordingSessionSerializer(SlotLog);
+
+#[async_trait::async_trait]
+impl Serializer<sessions::ActiveModel> for RecordingSessionSerializer {
+    fn validate(
+        &self,
+        _row: &mut sessions::ActiveModel,
+        _old_row: Option<&sessions::Model>,
+    ) -> Result<(), String> {
+        self.0.record("session.validate");
+        Ok(())
+    }
+
+    async fn validate_list(
+        &self,
+        _transaction: &DatabaseTransaction,
+        write_set: &mut [WriteSetEntry<'_, sessions::ActiveModel>],
+    ) -> Result<(), String> {
+        self.0
+            .record(format!("session.validate_list:{}", write_set.len()));
+        Ok(())
+    }
+
+    async fn create(
+        &self,
+        row: sessions::ActiveModel,
+        default_create: DefaultCreate<'_, sessions::ActiveModel>,
+    ) -> async_graphql::Result<sessions::Model> {
+        self.0.record("session.create");
+        default_create.call(row).await
+    }
+
+    async fn on_commit(&self, _action: OperationType, _row: &sessions::Model) {
+        self.0.record("session.on_commit");
+    }
+}
+
+struct CreateRunAndSession;
+
+#[async_trait::async_trait]
+impl Action<agent_runs::Entity> for CreateRunAndSession {
+    async fn execute(
+        &self,
+        ctx: &mut ActionContext<'_, '_>,
+    ) -> async_graphql::Result<Option<agent_runs::Model>> {
+        let run = ctx
+            .get_serializer(agent_runs::ActiveModel {
+                launch_configuration_id: Set(1),
+                provider: Set("provider".to_owned()),
+                model: Set("model".to_owned()),
+                effort: Set("effort".to_owned()),
+                status: Set("starting".to_owned()),
+                ..Default::default()
+            })
+            .save()
+            .await?;
+        ctx.get_serializer(sessions::ActiveModel {
+            agent_run_id: Set(run.id),
+            ..Default::default()
+        })
+        .save()
+        .await?;
+        Ok(Some(run))
+    }
+}
+
+struct CreateAgentRun;
+
+#[async_trait::async_trait]
+impl Action<agent_runs::Entity> for CreateAgentRun {
+    async fn execute(
+        &self,
+        ctx: &mut ActionContext<'_, '_>,
+    ) -> async_graphql::Result<Option<agent_runs::Model>> {
+        ctx.get_serializer(agent_runs::ActiveModel {
+            launch_configuration_id: Set(1),
+            provider: Set("action".to_owned()),
+            model: Set("model".to_owned()),
+            effort: Set("effort".to_owned()),
+            status: Set("starting".to_owned()),
+            ..Default::default()
+        })
+        .save()
+        .await
+        .map(Some)
+    }
+}
+
+struct AttributedAgentRunSerializer {
+    owner: &'static str,
+    log: SlotLog,
+}
+
+#[async_trait::async_trait]
+impl Serializer<agent_runs::ActiveModel> for AttributedAgentRunSerializer {
+    fn validate(
+        &self,
+        _row: &mut agent_runs::ActiveModel,
+        _old_row: Option<&agent_runs::Model>,
+    ) -> Result<(), String> {
+        self.log.record(format!("{}.validate", self.owner));
+        Ok(())
+    }
+
+    async fn validate_list(
+        &self,
+        _transaction: &DatabaseTransaction,
+        _write_set: &mut [WriteSetEntry<'_, agent_runs::ActiveModel>],
+    ) -> Result<(), String> {
+        self.log.record(format!("{}.validate_list", self.owner));
+        Ok(())
+    }
+
+    async fn create(
+        &self,
+        row: agent_runs::ActiveModel,
+        default_create: DefaultCreate<'_, agent_runs::ActiveModel>,
+    ) -> async_graphql::Result<agent_runs::Model> {
+        self.log.record(format!("{}.create", self.owner));
+        default_create.call(row).await
+    }
+
+    async fn on_commit(&self, _action: OperationType, _row: &agent_runs::Model) {
+        self.log.record(format!("{}.on_commit", self.owner));
     }
 }
 
@@ -248,26 +442,158 @@ async fn schema_with(launcher: FakeLauncher) -> async_graphql::dynamic::Schema {
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, launch_configurations, mutation: false);
     seaography::register_entity!(builder, agent_runs, mutation: false);
-    register_hooked_create_one::<agent_runs::Entity, agent_runs::ActiveModel>(&mut builder);
+    register_hooked_create_one::<agent_runs::Entity, agent_runs::ActiveModel>(
+        &mut builder,
+        ViewSerializers::default(),
+    );
     register_action::<agent_runs::Entity, _>(
         &mut builder,
         ActionField::new("launchAgentRun", OperationType::Create)
             .argument(id_argument("launchConfigurationId"))
             .argument(string_argument("command")),
         LaunchAgentRun,
+        ViewSerializers::default().serializer::<agent_runs::ActiveModel, _>(AgentRunSerializer),
     );
     register_action::<agent_runs::Entity, _>(
         &mut builder,
         ActionField::new("leakDatabase", OperationType::Read).nullable(),
         LeakDatabase,
+        ViewSerializers::default(),
     );
     builder
         .schema_builder()
         .data(database)
-        .data(Serializers::default().register::<agent_runs::ActiveModel, _>(AgentRunSerializer))
         .data(launcher)
         .finish()
         .expect("build actions schema")
+}
+
+#[tokio::test]
+async fn one_action_resolves_each_model_against_its_own_binding() {
+    let database = Database::connect("sqlite::memory:")
+        .await
+        .expect("open in-memory test database");
+    let schema = Schema::new(database.get_database_backend());
+    for statement in [
+        schema.create_table_from_entity(agent_runs::Entity),
+        schema.create_table_from_entity(sessions::Entity),
+    ] {
+        database.execute(&statement).await.expect("create table");
+    }
+
+    let log = SlotLog::default();
+    let mut builder = Builder::new(&CONTEXT, database.clone());
+    seaography::register_entity!(builder, agent_runs, mutation: false);
+    seaography::register_entity!(builder, sessions, mutation: false);
+    register_action::<agent_runs::Entity, _>(
+        &mut builder,
+        ActionField::new("launchAgentRun", OperationType::Create),
+        CreateRunAndSession,
+        ViewSerializers::default()
+            .serializer::<agent_runs::ActiveModel, _>(RecordingAgentRunSerializer(log.clone()))
+            .serializer::<sessions::ActiveModel, _>(RecordingSessionSerializer(log.clone())),
+    );
+    let schema = builder
+        .schema_builder()
+        .data(database)
+        .finish()
+        .expect("build two-model action schema");
+
+    let response = schema
+        .execute(
+            async_graphql::Request::new("mutation { launchAgentRun { id } }")
+                .data(SignalBuffer::default()),
+        )
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        log.entries(),
+        vec![
+            "run.validate",
+            "run.validate_list:1",
+            "run.create",
+            "run.on_commit",
+            "session.validate",
+            "session.validate_list:1",
+            "session.create",
+            "session.on_commit",
+        ],
+        "each stage must use only the binding for its model"
+    );
+}
+
+#[tokio::test]
+async fn action_and_hooked_view_keep_same_entity_rows_with_their_own_serializer() {
+    let database = Database::connect("sqlite::memory:")
+        .await
+        .expect("open in-memory test database");
+    let schema = Schema::new(database.get_database_backend());
+    database
+        .execute(&schema.create_table_from_entity(agent_runs::Entity))
+        .await
+        .expect("create table");
+
+    let log = SlotLog::default();
+    let mut builder = Builder::new(&ATTRIBUTION_CONTEXT, database.clone());
+    seaography::register_entity!(builder, agent_runs, mutation: false);
+    register_hooked_create_one::<agent_runs::Entity, agent_runs::ActiveModel>(
+        &mut builder,
+        ViewSerializers::default().serializer::<agent_runs::ActiveModel, _>(
+            AttributedAgentRunSerializer {
+                owner: "hooked",
+                log: log.clone(),
+            },
+        ),
+    );
+    register_action::<agent_runs::Entity, _>(
+        &mut builder,
+        ActionField::new("launchAgentRun", OperationType::Create),
+        CreateAgentRun,
+        ViewSerializers::default().serializer::<agent_runs::ActiveModel, _>(
+            AttributedAgentRunSerializer {
+                owner: "action",
+                log: log.clone(),
+            },
+        ),
+    );
+    let schema = builder
+        .schema_builder()
+        .data(database)
+        .finish()
+        .expect("build attribution schema");
+
+    let response = schema
+        .execute(
+            async_graphql::Request::new(
+                r#"mutation {
+                    launchAgentRun { id }
+                    agentRunsCreateOne(data: {
+                        launchConfigurationId: 1,
+                        provider: "hooked",
+                        model: "model",
+                        effort: "effort",
+                        status: "starting"
+                    }) { id }
+                }"#,
+            )
+            .data(SignalBuffer::default()),
+        )
+        .await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        log.entries(),
+        vec![
+            "action.validate",
+            "action.validate_list",
+            "action.create",
+            "action.on_commit",
+            "hooked.validate",
+            "hooked.validate_list",
+            "hooked.create",
+            "hooked.on_commit",
+        ],
+        "each view must keep validation, persistence, and delivery on its own binding"
+    );
 }
 
 async fn launch(

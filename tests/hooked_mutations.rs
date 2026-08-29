@@ -16,7 +16,7 @@ use seaography::{
 
 use seaolim::{
     register_generated_mutations, register_hooked_create_one, register_hooked_delete,
-    register_hooked_update, DefaultUpdate, GeneratedMutations, Serializer, Serializers,
+    register_hooked_update, DefaultUpdate, GeneratedMutations, Serializer, ViewSerializers,
     WriteSetEntry,
 };
 
@@ -84,12 +84,11 @@ static SCOPED: LazyLock<BuilderContext> =
 /// builders and create-batch by the generated one.
 async fn hooked_schema(
     context: &'static BuilderContext,
-    serializers: Serializers,
 ) -> seaography::async_graphql::dynamic::Schema {
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(context, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
-    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
+    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder, probe_rules());
     register_generated_mutations::<probes::Entity, probes::ActiveModel>(
         &mut builder,
         GeneratedMutations {
@@ -98,32 +97,32 @@ async fn hooked_schema(
             update: false,
             delete: false,
         },
+        probe_rules(),
     );
-    register_hooked_update::<probes::Entity, probes::ActiveModel>(&mut builder);
-    register_hooked_delete::<probes::Entity, probes::ActiveModel>(&mut builder);
+    register_hooked_update::<probes::Entity, probes::ActiveModel>(&mut builder, probe_rules());
+    register_hooked_delete::<probes::Entity, probes::ActiveModel>(&mut builder, probe_rules());
     builder
         .schema_builder()
         .data(database)
-        .data(serializers)
         .finish()
         .expect("build hooked schema")
 }
 
-fn probe_rules() -> Serializers {
-    Serializers::default().register::<probes::ActiveModel, _>(ProbeRules)
+fn probe_rules() -> ViewSerializers {
+    ViewSerializers::default().serializer::<probes::ActiveModel, _>(ProbeRules)
 }
 
 #[tokio::test]
 async fn hooked_bundle_is_sdl_identical_to_native_bundle() {
     assert_eq!(
-        hooked_schema(&PLAIN, probe_rules()).await.sdl(),
+        hooked_schema(&PLAIN).await.sdl(),
         common::probes_schema(&PLAIN).await.sdl()
     );
 }
 
 #[tokio::test]
 async fn update_runs_the_serializer_slot_per_row() {
-    let schema = hooked_schema(&PLAIN, probe_rules()).await;
+    let schema = hooked_schema(&PLAIN).await;
 
     let response = schema
         .execute(r#"mutation { probesCreateOne(data: { value: "a" }) { id } }"#)
@@ -147,7 +146,7 @@ async fn update_runs_the_serializer_slot_per_row() {
 
 #[tokio::test]
 async fn create_enforces_the_entity_filter() {
-    let schema = hooked_schema(&SCOPED, probe_rules()).await;
+    let schema = hooked_schema(&SCOPED).await;
 
     let allowed = schema
         .execute(r#"mutation { probesCreateOne(data: { value: "fine" }) { value } }"#)
@@ -175,7 +174,7 @@ async fn create_enforces_the_entity_filter() {
 
 #[tokio::test]
 async fn delete_lets_the_serializer_veto_individual_rows() {
-    let schema = hooked_schema(&PLAIN, probe_rules()).await;
+    let schema = hooked_schema(&PLAIN).await;
 
     for value in ["keep", "discard"] {
         let response = schema

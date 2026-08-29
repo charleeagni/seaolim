@@ -3,13 +3,15 @@
 //! [`ActionContext`] is opaque over the database: action code parses
 //! arguments, loads scoped rows with [`ActionContext::get_object`], and
 //! writes exclusively through [`BoundSerializer::save`], which runs the
-//! entity's full serializer lifecycle (CDN-4's fixed order) in its own
+//! serializer this action bound for the model through its full lifecycle
+//! (CDN-4's fixed order) in its own
 //! short library-owned transaction — one call, one stage, committed before
 //! the call resolves (ADR 0002). No transaction ever spans application code
 //! between saves, and there is no public path from action code to a
 //! `DatabaseConnection` or `DatabaseTransaction`.
 
 use std::any::{Any, TypeId};
+use std::sync::Arc;
 
 use sea_orm::{
     ActiveModelBehavior, ActiveModelTrait, ActiveValue, ColumnTrait, Condition, DatabaseConnection,
@@ -25,8 +27,8 @@ use seaography::{
 use crate::mutation_error::mutation_error;
 use crate::restricted_model_mutation::{enforce_create_filter, run_save_hook};
 use crate::serializer::{
-    capture_on_commit_row, deliver_on_commit, serializer_for, DefaultCallState, DefaultCreate,
-    DefaultUpdate,
+    capture_on_commit_row, deliver_on_commit, DefaultCallState, DefaultCreate, DefaultUpdate,
+    ViewId, ViewSerializers,
 };
 use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
@@ -44,14 +46,23 @@ fn not_found(object_name: &str) -> async_graphql::Error {
 pub struct ActionContext<'r, 'ctx> {
     resolver: &'r ResolverContext<'ctx>,
     context: &'static BuilderContext,
+    view: ViewId,
+    serializers: Arc<ViewSerializers>,
 }
 
 impl<'r, 'ctx> ActionContext<'r, 'ctx> {
     pub(crate) fn new(
         resolver: &'r ResolverContext<'ctx>,
         context: &'static BuilderContext,
+        view: ViewId,
+        serializers: Arc<ViewSerializers>,
     ) -> Self {
-        Self { resolver, context }
+        Self {
+            resolver,
+            context,
+            view,
+            serializers,
+        }
     }
 
     /// Typed `ID!` argument. v1 validation is the GraphQL schema type plus
@@ -135,10 +146,11 @@ impl<'r, 'ctx> ActionContext<'r, 'ctx> {
             .ok_or_else(|| not_found(&object_name))
     }
 
-    /// DRF `get_serializer(data=...)`: bind the entity's registered
-    /// serializer to a proposed new row. [`BoundSerializer::save`] performs
-    /// a create stage. The proposed row's `Set` columns are the declared
-    /// write; each one passes `field_guard(Create)`.
+    /// DRF `get_serializer(data=...)`: bind the serializer this action
+    /// registered for the model to a proposed new row. If this action did
+    /// not bind that model, [`BoundSerializer::save`] uses the plain write
+    /// path without serializer slots. The proposed row's `Set` columns are
+    /// the declared write; each one passes `field_guard(Create)`.
     pub fn get_serializer<A>(&mut self, proposed: A) -> BoundSerializer<'r, 'ctx, A>
     where
         A: ActiveModelTrait,
@@ -146,6 +158,8 @@ impl<'r, 'ctx> ActionContext<'r, 'ctx> {
         BoundSerializer {
             resolver: self.resolver,
             context: self.context,
+            view: self.view.clone(),
+            serializers: self.serializers.clone(),
             write: StageWrite::Create { row: proposed },
         }
     }
@@ -169,6 +183,8 @@ impl<'r, 'ctx> ActionContext<'r, 'ctx> {
         BoundSerializer {
             resolver: self.resolver,
             context: self.context,
+            view: self.view.clone(),
+            serializers: self.serializers.clone(),
             write: StageWrite::Update { instance, patch },
         }
     }
@@ -179,11 +195,13 @@ enum StageWrite<A: ActiveModelTrait> {
     Update { instance: ModelOf<A>, patch: A },
 }
 
-/// The entity's serializer bound to one proposed write — DRF's bound
-/// serializer instance. One [`Self::save`] call is one stage.
+/// The action's serializer for the model bound to one proposed write. This
+/// is DRF's bound serializer instance. One [`Self::save`] call is one stage.
 pub struct BoundSerializer<'r, 'ctx, A: ActiveModelTrait> {
     resolver: &'r ResolverContext<'ctx>,
     context: &'static BuilderContext,
+    view: ViewId,
+    serializers: Arc<ViewSerializers>,
     write: StageWrite<A>,
 }
 
@@ -205,6 +223,8 @@ where
         let Self {
             resolver,
             context,
+            view,
+            serializers,
             write,
         } = self;
         let entity_object_builder = EntityObjectBuilder { context };
@@ -242,8 +262,8 @@ where
         // The save hook captures signal rows; every abort from here to
         // commit must discard them (`crate::signals`).
         let result =
-            crate::signals::discard_captured_rows_on_error(resolver, &object_name, async {
-                let serializer = serializer_for::<A>(resolver);
+            crate::signals::discard_captured_rows_on_error(&view, resolver, &object_name, async {
+                let serializer = serializers.get::<A>();
                 let (old_model, mut row) = match write {
                     StageWrite::Create { row } => (None, row),
                     StageWrite::Update { instance, patch } => {
@@ -292,6 +312,8 @@ where
                     },
                 }];
                 if let GuardAction::Block(reason) = run_write_set_rules::<A::Entity, A>(
+                    &serializers,
+                    &view,
                     resolver,
                     &object_name,
                     operation,
@@ -304,8 +326,8 @@ where
                 }
 
                 // Persistence belongs to the serializer's create()/update()
-                // slot; entities without a serializer keep the plain write. The
-                // guardrail rejects an override that resolved neither the
+                // slot. Models this action has not bound keep the plain write.
+                // The guardrail rejects an override that resolved neither the
                 // default nor an escape hatch (`crate::serializer`).
                 let (result, persisted) = match (&old_model, serializer) {
                     (None, Some(serializer)) => {
@@ -343,7 +365,13 @@ where
                     .await?;
                 }
                 if persisted {
-                    capture_on_commit_row::<A>(resolver, &object_name, &result);
+                    capture_on_commit_row::<A>(
+                        &serializers,
+                        &view,
+                        resolver,
+                        &object_name,
+                        &result,
+                    );
                 }
                 transaction.commit().await?;
                 Ok(result)
@@ -351,7 +379,7 @@ where
             .await?;
 
         hooks.entity_watch(resolver, &object_name, operation).await;
-        deliver_on_commit::<A>(resolver, &object_name, operation).await;
+        deliver_on_commit::<A>(&serializers, &view, resolver, &object_name, operation).await;
         Ok(result)
     }
 }

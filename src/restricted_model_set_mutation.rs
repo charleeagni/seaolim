@@ -21,6 +21,8 @@
 //! set to `true`, which preserves existing success-flag delete contracts.
 //! [`RestrictedMutationField::nullable`] does not apply here.
 
+use std::sync::Arc;
+
 use sea_orm::{
     entity::prelude::async_trait, ActiveModelTrait, DatabaseConnection, DatabaseTransaction,
     EntityTrait, IntoActiveModel, TransactionTrait,
@@ -36,7 +38,7 @@ use seaography::{
 use crate::restricted_model_mutation::{
     enforce_create_filter, run_save_hook, RestrictedMutationField, WritePermit,
 };
-use crate::serializer::{capture_on_commit_row, deliver_on_commit};
+use crate::serializer::{capture_on_commit_row, deliver_on_commit, ViewId, ViewSerializers};
 use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 /// One member of a restricted write set.
@@ -125,6 +127,7 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
     builder: &mut Builder,
     declaration: RestrictedMutationField,
     hook: H,
+    serializers: ViewSerializers,
 ) where
     T: EntityTrait + 'static,
     T::Model: Sync + IntoActiveModel<A>,
@@ -139,6 +142,8 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
         TypeRef::named_nn_list_nn(&object_name)
     };
     let action = declaration.action;
+    let view = ViewId::from(declaration.name.as_str());
+    let serializers = Arc::new(serializers);
     let hook_owns_authorization = declaration.hook_owns_authorization;
     let returns_boolean = declaration.returns_boolean;
     let hook = std::sync::Arc::new(hook);
@@ -146,6 +151,8 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
     let mut field = Field::new(declaration.name, output_type, move |ctx| {
         let object_name = object_name.clone();
         let hook = hook.clone();
+        let serializers = serializers.clone();
+        let view = view.clone();
         FieldFuture::new(async move {
             if !hook_owns_authorization {
                 if let GuardAction::Block(reason) = hooks.entity_guard(&ctx, &object_name, action) {
@@ -161,69 +168,74 @@ pub fn register_restricted_model_set_mutation<T, A, H>(
 
             // The save hook captures signal rows; every abort from here to
             // commit must discard them (`crate::signals`).
-            let rows = crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
-                for write in writes.iter_mut() {
-                    run_save_hook(hooks, &ctx, &object_name, action, write.active_model_mut())?;
-                }
-
-                let mut write_set: Vec<_> = writes
-                    .iter_mut()
-                    .map(ModelSetWrite::as_write_set_row)
-                    .collect();
-                if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
-                    &ctx,
-                    &object_name,
-                    action,
-                    &transaction,
-                    &mut write_set,
-                )
-                .await
-                {
-                    return Err(guard_error(reason, "Write-set rule blocked the write."));
-                }
-                drop(write_set);
-
-                let mut rows = Vec::with_capacity(writes.len());
-                for write in writes {
-                    match write {
-                        ModelSetWrite::Insert(active_model) => {
-                            let model = active_model.insert(&transaction).await?;
-                            enforce_create_filter::<T>(
-                                hooks,
-                                &ctx,
-                                &object_name,
-                                &transaction,
-                                &model,
-                            )
-                            .await?;
-                            rows.push(model);
-                        }
-                        ModelSetWrite::Update { active_model, .. } => {
-                            rows.push(active_model.update(&transaction).await?);
-                        }
-                        ModelSetWrite::Delete {
-                            model,
-                            active_model,
-                        } => {
-                            active_model.delete(&transaction).await?;
-                            rows.push(model);
-                        }
+            let rows =
+                crate::signals::discard_captured_rows_on_error(&view, &ctx, &object_name, async {
+                    for write in writes.iter_mut() {
+                        run_save_hook(hooks, &ctx, &object_name, action, write.active_model_mut())?;
                     }
-                    capture_on_commit_row::<A>(
+
+                    let mut write_set: Vec<_> = writes
+                        .iter_mut()
+                        .map(ModelSetWrite::as_write_set_row)
+                        .collect();
+                    if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
+                        &serializers,
+                        &view,
                         &ctx,
                         &object_name,
-                        rows.last().expect("row was just pushed"),
-                    );
-                }
+                        action,
+                        &transaction,
+                        &mut write_set,
+                    )
+                    .await
+                    {
+                        return Err(guard_error(reason, "Write-set rule blocked the write."));
+                    }
+                    drop(write_set);
 
-                transaction.commit().await?;
-                Ok(rows)
-            })
-            .await?;
+                    let mut rows = Vec::with_capacity(writes.len());
+                    for write in writes {
+                        match write {
+                            ModelSetWrite::Insert(active_model) => {
+                                let model = active_model.insert(&transaction).await?;
+                                enforce_create_filter::<T>(
+                                    hooks,
+                                    &ctx,
+                                    &object_name,
+                                    &transaction,
+                                    &model,
+                                )
+                                .await?;
+                                rows.push(model);
+                            }
+                            ModelSetWrite::Update { active_model, .. } => {
+                                rows.push(active_model.update(&transaction).await?);
+                            }
+                            ModelSetWrite::Delete {
+                                model,
+                                active_model,
+                            } => {
+                                active_model.delete(&transaction).await?;
+                                rows.push(model);
+                            }
+                        }
+                        capture_on_commit_row::<A>(
+                            &serializers,
+                            &view,
+                            &ctx,
+                            &object_name,
+                            rows.last().expect("row was just pushed"),
+                        );
+                    }
+
+                    transaction.commit().await?;
+                    Ok(rows)
+                })
+                .await?;
             if !rows.is_empty() {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }
-            deliver_on_commit::<A>(&ctx, &object_name, action).await;
+            deliver_on_commit::<A>(&serializers, &view, &ctx, &object_name, action).await;
             permit.committed();
 
             if returns_boolean {

@@ -8,7 +8,7 @@
 //! before any row is persisted.
 //!
 //! Since CDN-4 this module is internal machinery: applications author
-//! cross-row rules on the entity's serializer
+//! cross-row rules on the view's serializer for the entity
 //! ([`crate::Serializer::validate_list`]), and the builders distribute that
 //! slot through this write-set pass. `WriteSetHook` and
 //! `ComposedWriteSetHooks` are no longer public API and cannot be attached
@@ -22,7 +22,7 @@ use sea_orm::{
 };
 use seaography::{async_graphql::dynamic::ResolverContext, GuardAction, OperationType};
 
-use crate::serializer::{serializer_for, WriteSetEntry};
+use crate::serializer::{ViewId, ViewSerializers, WriteSetEntry};
 
 /// One row in a mutation's write set.
 ///
@@ -170,10 +170,12 @@ impl ComposedWriteSetHooks {
 
 /// Run the set-level rules for one mutation: the internal composed
 /// write-set hooks (when any are attached as request data by crate code),
-/// then the entity serializer's list-level
+/// then the view-bound serializer's list-level
 /// [`crate::Serializer::validate_list`] — the public authoring surface that
 /// compiles down to this machinery.
 pub(crate) async fn run_write_set_rules<T, A>(
+    bindings: &ViewSerializers,
+    view: &ViewId,
     ctx: &ResolverContext<'_>,
     entity: &str,
     action: OperationType,
@@ -190,7 +192,7 @@ where
         None => GuardAction::Allow,
     };
     let result = match result {
-        GuardAction::Allow => match serializer_for::<A>(ctx) {
+        GuardAction::Allow => match bindings.get::<A>() {
             Some(serializer) => {
                 let mut write_set: Vec<WriteSetEntry<'_, A>> =
                     rows.iter_mut().filter_map(WriteSetRow::as_entry).collect();
@@ -205,11 +207,11 @@ where
     };
     match result {
         GuardAction::Allow => {
-            crate::signals::refresh_write_set_rows(ctx, entity, rows);
+            crate::signals::refresh_write_set_rows(view, ctx, entity, rows);
             GuardAction::Allow
         }
         GuardAction::Block(reason) => {
-            crate::signals::discard_write_set_rows(ctx, entity);
+            crate::signals::discard_write_set_rows(view, ctx, entity);
             GuardAction::Block(reason)
         }
     }

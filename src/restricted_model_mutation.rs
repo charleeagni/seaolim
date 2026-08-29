@@ -5,6 +5,12 @@
 //! token while still using Seaography guards, lifecycle hooks, SeaORM row
 //! behavior, and post-commit signals. Application code prepares a model write;
 //! this module owns the resolver, transaction, persistence, and watch timing.
+//!
+//! This one-row path runs only a bound serializer's `on_commit` slot. The
+//! hook prepares the write and this builder persists it directly, so
+//! `validate`, `validate_list`, `create`, and `update` do not run here.
+
+use std::sync::Arc;
 
 use sea_orm::{
     entity::prelude::async_trait, ActiveModelTrait, ColumnTrait, Condition, DatabaseConnection,
@@ -19,6 +25,8 @@ use seaography::{
     guard_error, Builder, DatabaseContext, EntityObjectBuilder, GuardAction, OperationType,
     UserContext,
 };
+
+use crate::serializer::{ViewId, ViewSerializers};
 
 /// A lock or other owned capability held from preparation through commit and
 /// post-commit signal dispatch.
@@ -124,6 +132,7 @@ pub fn register_restricted_model_mutation<T, A, H>(
     builder: &mut Builder,
     declaration: RestrictedMutationField,
     hook: H,
+    serializers: ViewSerializers,
 ) where
     T: EntityTrait,
     T::Model: Sync + IntoActiveModel<A>,
@@ -140,6 +149,8 @@ pub fn register_restricted_model_mutation<T, A, H>(
         TypeRef::named_nn(&object_name)
     };
     let action = declaration.action;
+    let view = ViewId::from(declaration.name.as_str());
+    let serializers = Arc::new(serializers);
     let hook_owns_authorization = declaration.hook_owns_authorization;
     let returns_boolean = declaration.returns_boolean;
     let hook = std::sync::Arc::new(hook);
@@ -147,6 +158,8 @@ pub fn register_restricted_model_mutation<T, A, H>(
     let mut field = Field::new(declaration.name, output_type, move |ctx| {
         let object_name = object_name.clone();
         let hook = hook.clone();
+        let serializers = serializers.clone();
+        let view = view.clone();
         FieldFuture::new(async move {
             if !hook_owns_authorization {
                 if let GuardAction::Block(reason) = hooks.entity_guard(&ctx, &object_name, action) {
@@ -163,7 +176,7 @@ pub fn register_restricted_model_mutation<T, A, H>(
             // The save hook captures signal rows; every abort from here to
             // commit must discard them (`crate::signals`).
             let result =
-                crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
+                crate::signals::discard_captured_rows_on_error(&view, &ctx, &object_name, async {
                     let result = match write {
                         ModelWrite::Noop => None,
                         ModelWrite::Insert(mut active_model) => {
@@ -194,7 +207,13 @@ pub fn register_restricted_model_mutation<T, A, H>(
                     };
 
                     if let Some(model) = &result {
-                        crate::serializer::capture_on_commit_row::<A>(&ctx, &object_name, model);
+                        crate::serializer::capture_on_commit_row::<A>(
+                            &serializers,
+                            &view,
+                            &ctx,
+                            &object_name,
+                            model,
+                        );
                     }
                     transaction.commit().await?;
                     Ok(result)
@@ -203,7 +222,14 @@ pub fn register_restricted_model_mutation<T, A, H>(
             if result.is_some() {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }
-            crate::serializer::deliver_on_commit::<A>(&ctx, &object_name, action).await;
+            crate::serializer::deliver_on_commit::<A>(
+                &serializers,
+                &view,
+                &ctx,
+                &object_name,
+                action,
+            )
+            .await;
             permit.committed();
 
             if returns_boolean {

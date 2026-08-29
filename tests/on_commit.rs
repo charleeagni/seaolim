@@ -25,7 +25,7 @@ use seaography::{
 use seaolim::{
     register_hooked_create_one, register_hooked_delete, register_hooked_update,
     register_restricted_model_mutation, string_argument, ModelWrite, PreparedModelWrite,
-    RestrictedModelMutation, RestrictedMutationField, Serializer, Serializers, SignalBuffer,
+    RestrictedModelMutation, RestrictedMutationField, Serializer, SignalBuffer, ViewSerializers,
     WriteSetEntry,
 };
 
@@ -62,8 +62,8 @@ impl Serializer<probes::ActiveModel> for ProbesSerializer {
     }
 }
 
-fn probes_serializers(seen: SeenEvents) -> Serializers {
-    Serializers::default().register::<probes::ActiveModel, _>(ProbesSerializer { seen })
+fn probes_serializers(seen: SeenEvents) -> ViewSerializers {
+    ViewSerializers::default().serializer::<probes::ActiveModel, _>(ProbesSerializer { seen })
 }
 
 fn request(query: &str) -> Request {
@@ -77,13 +77,21 @@ async fn on_commit_carries_the_persisted_row_on_create_update_and_delete() {
     let database = common::database_with_probes().await;
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
-    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
-    register_hooked_update::<probes::Entity, probes::ActiveModel>(&mut builder);
-    register_hooked_delete::<probes::Entity, probes::ActiveModel>(&mut builder);
+    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        probes_serializers(seen.clone()),
+    );
+    register_hooked_update::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        probes_serializers(seen.clone()),
+    );
+    register_hooked_delete::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        probes_serializers(seen.clone()),
+    );
     let schema = builder
         .schema_builder()
         .data(database)
-        .data(probes_serializers(seen.clone()))
         .finish()
         .expect("build on-commit schema");
 
@@ -192,19 +200,25 @@ impl Extension for ContainCreateProbeErrorsExtension {
 fn scoped_schema(database: DatabaseConnection, seen: SeenEvents) -> Schema {
     let mut builder = Builder::new(&SCOPED_CONTEXT, database.clone());
     seaography::register_entity!(builder, probes, mutation: false);
-    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
-    register_hooked_update::<probes::Entity, probes::ActiveModel>(&mut builder);
+    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        probes_serializers(seen.clone()),
+    );
+    register_hooked_update::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        probes_serializers(seen.clone()),
+    );
     register_restricted_model_mutation::<probes::Entity, probes::ActiveModel, _>(
         &mut builder,
         RestrictedMutationField::new("create_probe", OperationType::Create)
             .argument(string_argument("value"))
             .nullable(),
         CreateProbe,
+        probes_serializers(seen),
     );
     builder
         .schema_builder()
         .data(database)
-        .data(probes_serializers(seen))
         .extension(ContainCreateProbeErrors)
         .finish()
         .expect("build scoped on-commit schema")

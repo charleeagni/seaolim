@@ -18,6 +18,8 @@
 //! Guard, filter, watch behavior and the `Int` rows-affected result mirror
 //! upstream. The SDL is pinned identical by `tests/hooked_mutations.rs`.
 
+use std::sync::Arc;
+
 use sea_orm::{
     ActiveModelTrait, DatabaseConnection, EntityTrait, IntoActiveModel, QueryFilter, QueryTrait,
     TransactionTrait,
@@ -30,7 +32,7 @@ use seaography::{
     OperationType, UserContext,
 };
 
-use crate::serializer::{capture_on_commit_row, deliver_on_commit, serializer_for};
+use crate::serializer::{capture_on_commit_row, deliver_on_commit, ViewId, ViewSerializers};
 use crate::write_set_hooks::{run_write_set_rules, WriteSetRow};
 
 pub struct HookedDeleteMutationBuilder {
@@ -38,7 +40,7 @@ pub struct HookedDeleteMutationBuilder {
 }
 
 impl HookedDeleteMutationBuilder {
-    pub fn to_field<T, A>(&self) -> Field
+    pub(crate) fn to_field<T, A>(&self, view: ViewId, serializers: Arc<ViewSerializers>) -> Field
     where
         T: EntityTrait,
         <T as EntityTrait>::Model: Sync + IntoActiveModel<A>,
@@ -61,6 +63,8 @@ impl HookedDeleteMutationBuilder {
             TypeRef::named_nn(TypeRef::INT),
             move |ctx| {
                 let object_name = object_name.clone();
+                let serializers = serializers.clone();
+                let view = view.clone();
                 FieldFuture::new(async move {
                     if let GuardAction::Block(reason) =
                         hooks.entity_guard(&ctx, &object_name, OperationType::Delete)
@@ -87,9 +91,12 @@ impl HookedDeleteMutationBuilder {
 
                     // The save hook captures signal rows; every abort from
                     // here to commit must discard them (`crate::signals`).
-                    let rows_affected =
-                        crate::signals::discard_captured_rows_on_error(&ctx, &object_name, async {
-                            let serializer = serializer_for::<A>(&ctx);
+                    let rows_affected = crate::signals::discard_captured_rows_on_error(
+                        &view,
+                        &ctx,
+                        &object_name,
+                        async {
+                            let serializer = serializers.get::<A>();
                             let mut writes = Vec::with_capacity(models.len());
                             for model in models {
                                 let mut row: A = model.clone().into_active_model();
@@ -124,6 +131,8 @@ impl HookedDeleteMutationBuilder {
                                 })
                                 .collect();
                             if let GuardAction::Block(reason) = run_write_set_rules::<T, A>(
+                                &serializers,
+                                &view,
                                 &ctx,
                                 &object_name,
                                 OperationType::Delete,
@@ -142,18 +151,32 @@ impl HookedDeleteMutationBuilder {
                             let mut rows_affected: u64 = 0;
                             for (model, row) in writes {
                                 rows_affected += row.delete(&transaction).await?.rows_affected;
-                                capture_on_commit_row::<A>(&ctx, &object_name, &model);
+                                capture_on_commit_row::<A>(
+                                    &serializers,
+                                    &view,
+                                    &ctx,
+                                    &object_name,
+                                    &model,
+                                );
                             }
 
                             transaction.commit().await?;
                             Ok(rows_affected)
-                        })
-                        .await?;
+                        },
+                    )
+                    .await?;
 
                     hooks
                         .entity_watch(&ctx, &object_name, OperationType::Delete)
                         .await;
-                    deliver_on_commit::<A>(&ctx, &object_name, OperationType::Delete).await;
+                    deliver_on_commit::<A>(
+                        &serializers,
+                        &view,
+                        &ctx,
+                        &object_name,
+                        OperationType::Delete,
+                    )
+                    .await;
 
                     Ok(Some(async_graphql::Value::from(rows_affected)))
                 })
@@ -168,14 +191,17 @@ impl HookedDeleteMutationBuilder {
 
 /// Register the hooked delete mutation for an entity registered with
 /// `mutation: false`.
-pub fn register_hooked_delete<T, A>(builder: &mut Builder)
+pub fn register_hooked_delete<T, A>(builder: &mut Builder, serializers: ViewSerializers)
 where
     T: EntityTrait,
     <T as EntityTrait>::Model: Sync + IntoActiveModel<A>,
     A: ActiveModelTrait<Entity = T> + sea_orm::ActiveModelBehavior + Send + 'static,
 {
     let context = builder.context;
+    let field_name = EntityDeleteMutationBuilder { context }.type_name::<T>();
+    let view = ViewId::from(field_name);
+    let serializers = Arc::new(serializers);
     builder
         .mutations
-        .push(HookedDeleteMutationBuilder { context }.to_field::<T, A>());
+        .push(HookedDeleteMutationBuilder { context }.to_field::<T, A>(view, serializers));
 }

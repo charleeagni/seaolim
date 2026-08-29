@@ -15,29 +15,41 @@ use sea_orm::{ActiveValue, ConnectionTrait, DatabaseTransaction, EntityTrait, Sc
 use seaography::{Builder, BuilderContext};
 use seaolim::{
     register_hooked_create_one, register_hooked_delete, register_hooked_update, Serializer,
-    Serializers, WriteSetEntry,
+    ViewSerializers, WriteSetEntry,
 };
 
 static CONTEXT: LazyLock<BuilderContext> = LazyLock::new(BuilderContext::default);
 
-async fn schema_with(serializers: Serializers) -> seaography::async_graphql::dynamic::Schema {
+async fn schema_with<S>(serializer: S) -> seaography::async_graphql::dynamic::Schema
+where
+    S: Serializer<write_rows::ActiveModel> + Clone + 'static,
+{
     let database = common::database_with_write_rows().await;
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, write_rows, mutation: false);
-    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
-    register_hooked_update::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
-    register_hooked_delete::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
+    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(
+        &mut builder,
+        registered(serializer.clone()),
+    );
+    register_hooked_update::<write_rows::Entity, write_rows::ActiveModel>(
+        &mut builder,
+        registered(serializer.clone()),
+    );
+    register_hooked_delete::<write_rows::Entity, write_rows::ActiveModel>(
+        &mut builder,
+        registered(serializer),
+    );
     builder
         .schema_builder()
         .data(database)
-        .data(serializers)
         .finish()
         .expect("build list-validate schema")
 }
 
-async fn schema_with_two_entities(
-    serializers: Serializers,
-) -> seaography::async_graphql::dynamic::Schema {
+async fn schema_with_two_entities<S>(serializer: S) -> seaography::async_graphql::dynamic::Schema
+where
+    S: Serializer<write_rows::ActiveModel> + Clone + 'static,
+{
     let database = common::database_with_write_rows().await;
     let create =
         Schema::new(database.get_database_backend()).create_table_from_entity(probes::Entity);
@@ -48,12 +60,17 @@ async fn schema_with_two_entities(
     let mut builder = Builder::new(&CONTEXT, database.clone());
     seaography::register_entity!(builder, write_rows, mutation: false);
     seaography::register_entity!(builder, probes, mutation: false);
-    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(&mut builder);
-    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(&mut builder);
+    register_hooked_create_one::<write_rows::Entity, write_rows::ActiveModel>(
+        &mut builder,
+        registered(serializer),
+    );
+    register_hooked_create_one::<probes::Entity, probes::ActiveModel>(
+        &mut builder,
+        ViewSerializers::default(),
+    );
     builder
         .schema_builder()
         .data(database)
-        .data(serializers)
         .finish()
         .expect("build two-entity list-validate schema")
 }
@@ -67,6 +84,7 @@ fn active_value<T: Clone + Into<Value>>(value: &ActiveValue<T>) -> Option<T> {
 
 /// The cross-row rule: at most one active row per parent, judged over the
 /// database state as this write set would leave it.
+#[derive(Clone)]
 struct OneActivePerParent;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -123,6 +141,7 @@ impl Serializer<write_rows::ActiveModel> for OneActivePerParent {
 
 /// Optimistic concurrency over the set: an update must carry the current
 /// revision, and the accepted write advances it.
+#[derive(Clone)]
 struct RevisionGuard;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -147,6 +166,7 @@ impl Serializer<write_rows::ActiveModel> for RevisionGuard {
 }
 
 /// Amends every row in the set — a per-set stamp no per-row slot can apply.
+#[derive(Clone)]
 struct StampSet;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -165,6 +185,7 @@ impl Serializer<write_rows::ActiveModel> for StampSet {
 
 /// Three rules in one slot: with one serializer per entity, composition
 /// order is source order and the first rejection wins.
+#[derive(Clone)]
 struct OrderedRules {
     first: Arc<AtomicUsize>,
     blocker: Arc<AtomicUsize>,
@@ -190,6 +211,7 @@ impl Serializer<write_rows::ActiveModel> for OrderedRules {
     }
 }
 
+#[derive(Clone)]
 struct RejectEverySet;
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -204,6 +226,7 @@ impl Serializer<write_rows::ActiveModel> for RejectEverySet {
 }
 
 /// Observes that a delete write set carries every fetched old row.
+#[derive(Clone)]
 struct ObserveDelete(Arc<AtomicUsize>);
 
 #[sea_orm::prelude::async_trait::async_trait]
@@ -226,11 +249,11 @@ impl Serializer<write_rows::ActiveModel> for ObserveDelete {
     }
 }
 
-fn registered<S>(serializer: S) -> Serializers
+fn registered<S>(serializer: S) -> ViewSerializers
 where
     S: Serializer<write_rows::ActiveModel> + 'static,
 {
-    Serializers::default().register::<write_rows::ActiveModel, _>(serializer)
+    ViewSerializers::default().serializer::<write_rows::ActiveModel, _>(serializer)
 }
 
 async fn create(
@@ -248,7 +271,7 @@ async fn create(
 
 #[tokio::test]
 async fn sibling_uniqueness_blocks_create_and_update_and_rolls_back() {
-    let schema = schema_with(registered(OneActivePerParent)).await;
+    let schema = schema_with(OneActivePerParent).await;
     assert!(create(&schema, 7, true, 1).await.errors.is_empty());
 
     let rejected_create = create(&schema, 7, true, 1).await;
@@ -281,7 +304,7 @@ async fn sibling_uniqueness_blocks_create_and_update_and_rolls_back() {
 
 #[tokio::test]
 async fn revision_guard_blocks_stale_and_advances_current_revision() {
-    let schema = schema_with(registered(RevisionGuard)).await;
+    let schema = schema_with(RevisionGuard).await;
     assert!(create(&schema, 1, false, 4).await.errors.is_empty());
 
     let stale = schema
@@ -304,7 +327,7 @@ async fn revision_guard_blocks_stale_and_advances_current_revision() {
 
 #[tokio::test]
 async fn amendments_apply_to_every_row_in_the_set() {
-    let schema = schema_with(registered(StampSet)).await;
+    let schema = schema_with(StampSet).await;
     assert!(create(&schema, 9, false, 1).await.errors.is_empty());
     assert!(create(&schema, 9, false, 1).await.errors.is_empty());
 
@@ -329,11 +352,11 @@ async fn rules_run_in_source_order_and_stop_at_the_first_rejection() {
     let first = Arc::new(AtomicUsize::new(0));
     let blocker = Arc::new(AtomicUsize::new(0));
     let skipped = Arc::new(AtomicUsize::new(0));
-    let schema = schema_with(registered(OrderedRules {
+    let schema = schema_with(OrderedRules {
         first: first.clone(),
         blocker: blocker.clone(),
         skipped: skipped.clone(),
-    }))
+    })
     .await;
 
     let response = create(&schema, 1, false, 1).await;
@@ -346,7 +369,7 @@ async fn rules_run_in_source_order_and_stop_at_the_first_rejection() {
 
 #[tokio::test]
 async fn entity_scoped_serializer_cannot_observe_or_block_another_entity() {
-    let schema = schema_with_two_entities(registered(RejectEverySet)).await;
+    let schema = schema_with_two_entities(RejectEverySet).await;
 
     let unrelated = schema
         .execute(r#"mutation { probesCreateOne(data: { value: "allowed" }) { id } }"#)
@@ -361,7 +384,7 @@ async fn entity_scoped_serializer_cannot_observe_or_block_another_entity() {
 #[tokio::test]
 async fn delete_write_set_exposes_fetched_old_rows() {
     let seen = Arc::new(AtomicUsize::new(0));
-    let schema = schema_with(registered(ObserveDelete(seen.clone()))).await;
+    let schema = schema_with(ObserveDelete(seen.clone())).await;
     assert!(create(&schema, 42, false, 1).await.errors.is_empty());
     assert!(create(&schema, 42, false, 1).await.errors.is_empty());
 
