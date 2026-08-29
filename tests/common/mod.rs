@@ -20,6 +20,9 @@ pub mod probes {
 }
 
 #[allow(dead_code)]
+pub mod write_rows_serializer;
+
+#[allow(dead_code)]
 pub mod write_rows {
     use sea_orm::entity::prelude::*;
 

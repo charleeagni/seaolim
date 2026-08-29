@@ -38,6 +38,19 @@ from the code, fix one of them.
   create-one, update, or delete mutation. It adds the per-row and set-level
   hook calls that upstream lacks, plus create scoping. Drift against
   upstream is pinned by an SDL-parity test.
+- **Serializer** — the per-entity object (CDN-4, DRF-verbatim) owning the
+  entity's data contract: `validate()` per row plus `create()`/`update()`
+  that own persistence around a callable default. One serializer per
+  entity, in one file, registered once via `Serializers` schema data; the
+  hooked builders drive their writes through it. Registration never
+  changes the SDL.
+- **Callable default** — the explicit `super()` stand-in
+  (`DefaultCreate`/`DefaultUpdate`) handed to a persistence slot: a
+  consuming handle that performs seaolim's standard save and records that
+  it ran. A slot that returns success without calling it — and without the
+  named `declare_persisted()`/`skip_persistence()` escape hatches — trips
+  the forgotten-default-call guardrail: the mutation fails and rolls back
+  instead of silently persisting nothing.
 - **Signal** — a post-commit event delivered by the `Signals` hook set via
   a per-request `SignalBuffer`. Carries the affected row wherever the save
   hook ran: create always; update and delete when the hooked builders serve

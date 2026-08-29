@@ -12,6 +12,9 @@
 //!   [`register_hooked_delete`] are SDL-identical replacements that run
 //!   `before_active_model_save` per row and enforce `entity_filter` on
 //!   create.
+//! - [`Serializer`] is the DRF-verbatim per-entity object owning validate
+//!   and persistence (create/update wrap a callable default); the hooked
+//!   builders drive writes through the entity's registered serializer.
 //! - [`Signals`] delivers post-commit events carrying the affected row.
 //! - [`WriteSetHook`] inspects or amends all rows in one mutation before
 //!   persistence. [`ComposedWriteSetHooks`] composes those rules.
@@ -32,6 +35,7 @@ pub mod hooked_delete_mutation;
 pub mod hooked_update_mutation;
 pub mod restricted_model_mutation;
 pub mod restricted_model_set_mutation;
+pub mod serializer;
 pub mod signals;
 pub mod write_set_hooks;
 
@@ -48,5 +52,6 @@ pub use restricted_model_set_mutation::{
     register_restricted_model_set_mutation, ModelSetWrite, PreparedModelSet,
     RestrictedModelSetMutation,
 };
+pub use serializer::{DefaultCreate, DefaultUpdate, Serializer, Serializers};
 pub use signals::{SignalBuffer, Signals};
 pub use write_set_hooks::{ComposedWriteSetHooks, WriteSetHook, WriteSetRow};

@@ -26,6 +26,7 @@ use seaography::{
     OperationType, UserContext,
 };
 
+use crate::serializer::{serializer_for, DefaultCallState, DefaultCreate};
 use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
 
 pub struct HookedCreateOneMutationBuilder {
@@ -104,6 +105,16 @@ impl HookedCreateOneMutationBuilder {
                                 ));
                             }
 
+                            let serializer = serializer_for::<A>(&ctx);
+                            if let Some(serializer) = serializer {
+                                if let Err(reason) = serializer.validate(&mut active_model, None) {
+                                    return Err(guard_error(
+                                        Some(reason),
+                                        "Rejected by the serializer's validate().",
+                                    ));
+                                }
+                            }
+
                             let mut write_set = [WriteSetRow::Create {
                                 active_model: &mut active_model,
                             }];
@@ -122,11 +133,30 @@ impl HookedCreateOneMutationBuilder {
                                 ));
                             }
 
-                            let result = active_model.insert(&transaction).await?;
+                            // Persistence belongs to the serializer's
+                            // create() slot; entities without a serializer
+                            // keep the plain insert. The guardrail rejects
+                            // an override that resolved neither the default
+                            // nor an escape hatch (`crate::serializer`).
+                            let (result, persisted) = match serializer {
+                                Some(serializer) => {
+                                    let state = DefaultCallState::default();
+                                    let result = serializer
+                                        .create(
+                                            active_model,
+                                            DefaultCreate::new(&transaction, state.clone()),
+                                        )
+                                        .await?;
+                                    state.guard_forgotten_default(&object_name, "create")?;
+                                    (result, state.persisted())
+                                }
+                                None => (active_model.insert(&transaction).await?, true),
+                            };
 
-                            if let Some(filter) =
-                                hooks.entity_filter(&ctx, &object_name, OperationType::Create)
-                            {
+                            if let (true, Some(filter)) = (
+                                persisted,
+                                hooks.entity_filter(&ctx, &object_name, OperationType::Create),
+                            ) {
                                 let mut primary_key = Condition::all();
                                 for key in <T::PrimaryKey as Iterable>::iter() {
                                     let column = key.into_column();

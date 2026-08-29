@@ -30,6 +30,7 @@ use seaography::{
     FilterInputBuilder, GuardAction, OperationType, UserContext,
 };
 
+use crate::serializer::{serializer_for, DefaultCallState, DefaultUpdate};
 use crate::write_set_hooks::{run_write_set_hooks, WriteSetRow};
 
 pub struct HookedUpdateMutationBuilder {
@@ -116,6 +117,7 @@ impl HookedUpdateMutationBuilder {
                             // Owned here so the future holds `A`, not `&A`,
                             // keeping it `Send` without an `A: Sync` bound.
                             let patch = patch;
+                            let serializer = serializer_for::<A>(&ctx);
                             let mut writes = Vec::with_capacity(models.len());
                             for model in models {
                                 let mut row: A = model.clone().into_active_model();
@@ -134,6 +136,15 @@ impl HookedUpdateMutationBuilder {
                                         reason,
                                         "Save hook blocked the update.",
                                     ));
+                                }
+                                if let Some(serializer) = serializer {
+                                    if let Err(reason) = serializer.validate(&mut row, Some(&model))
+                                    {
+                                        return Err(guard_error(
+                                            Some(reason),
+                                            "Rejected by the serializer's validate().",
+                                        ));
+                                    }
                                 }
                                 writes.push((model, row));
                             }
@@ -161,9 +172,28 @@ impl HookedUpdateMutationBuilder {
                             }
                             drop(write_set);
 
+                            // Persistence belongs to the serializer's
+                            // update() slot; entities without a serializer
+                            // keep the plain update. The guardrail rejects
+                            // an override that resolved neither the default
+                            // nor an escape hatch (`crate::serializer`).
                             let mut updated = Vec::with_capacity(writes.len());
-                            for (_, row) in writes {
-                                updated.push(row.update(&transaction).await?);
+                            for (old_model, row) in writes {
+                                updated.push(match serializer {
+                                    Some(serializer) => {
+                                        let state = DefaultCallState::default();
+                                        let result = serializer
+                                            .update(
+                                                &old_model,
+                                                row,
+                                                DefaultUpdate::new(&transaction, state.clone()),
+                                            )
+                                            .await?;
+                                        state.guard_forgotten_default(&object_name, "update")?;
+                                        result
+                                    }
+                                    None => row.update(&transaction).await?,
+                                });
                             }
 
                             transaction.commit().await?;
