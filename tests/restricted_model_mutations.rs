@@ -210,3 +210,68 @@ async fn restricted_delete_can_preserve_a_boolean_success_contract() {
         .unwrap()
         .is_none());
 }
+
+struct ReplayProbe;
+
+#[sea_orm::prelude::async_trait::async_trait]
+impl RestrictedModelMutation<probes::Entity, probes::ActiveModel> for ReplayProbe {
+    async fn prepare(
+        &self,
+        _ctx: &ResolverContext<'_>,
+        transaction: &DatabaseTransaction,
+    ) -> seaography::async_graphql::Result<PreparedModelWrite<probes::ActiveModel, probes::Model>>
+    {
+        let model = probes::Entity::find_by_id(1)
+            .one(transaction)
+            .await?
+            .unwrap();
+        Ok(PreparedModelWrite::new(ModelWrite::Existing(model), ()))
+    }
+}
+
+#[tokio::test]
+async fn restricted_replay_returns_committed_model_without_write_or_commit_notification() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let database = common::database_with_probes().await;
+    probes::ActiveModel {
+        id: Set(1),
+        value: Set("original".to_owned()),
+        ..Default::default()
+    }
+    .insert(&database)
+    .await
+    .unwrap();
+    let mut builder = Builder::new(&CONTEXT, database.clone());
+    seaography::register_entity!(builder, probes, mutation: false);
+    register_restricted_model_mutation::<probes::Entity, probes::ActiveModel, _>(
+        &mut builder,
+        RestrictedMutationField::new("create_probe", OperationType::Create),
+        ReplayProbe,
+        ViewSerializers::default()
+            .serializer::<probes::ActiveModel, _>(ObserveCommits { seen: seen.clone() }),
+    );
+    let schema = builder.schema_builder().data(database).finish().unwrap();
+    for _ in 0..2 {
+        let response = schema
+            .execute(
+                Request::new("mutation { create_probe { id value } }")
+                    .data(SignalBuffer::default()),
+            )
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        assert_eq!(
+            response.data,
+            seaography::async_graphql::value!({"create_probe": {"id": 1, "value": "original"}})
+        );
+    }
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "replay must not report another committed write"
+    );
+    let response = schema.execute("{ probes { nodes { id value } } }").await;
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data,
+        seaography::async_graphql::value!({"probes": {"nodes": [{"id": 1, "value": "original"}]}})
+    );
+}

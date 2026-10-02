@@ -38,9 +38,15 @@ impl WritePermit for () {}
 
 /// The single model write prepared by a restricted mutation hook.
 pub enum ModelWrite<A, M> {
+    /// Return a previously committed model without persistence or write signals.
+    /// The prepare hook owns receipt validation and caller authorization.
+    Existing(M),
     Insert(A),
     Update(A),
-    Delete { model: M, active_model: A },
+    Delete {
+        model: M,
+        active_model: A,
+    },
     Noop,
 }
 
@@ -173,12 +179,15 @@ pub fn register_restricted_model_mutation<T, A, H>(
             let transaction = database.begin().await?;
             let PreparedModelWrite { write, permit } = hook.prepare(&ctx, &transaction).await?;
 
+            let replay = matches!(&write, ModelWrite::Existing(_));
+
             // The save hook captures signal rows; every abort from here to
             // commit must discard them (`crate::signals`).
             let result =
                 crate::signals::discard_captured_rows_on_error(&view, &ctx, &object_name, async {
                     let result = match write {
                         ModelWrite::Noop => None,
+                        ModelWrite::Existing(model) => Some(model),
                         ModelWrite::Insert(mut active_model) => {
                             run_save_hook(hooks, &ctx, &object_name, action, &mut active_model)?;
                             let model = active_model.insert(&transaction).await?;
@@ -206,7 +215,7 @@ pub fn register_restricted_model_mutation<T, A, H>(
                         }
                     };
 
-                    if let Some(model) = &result {
+                    if let Some(model) = result.as_ref().filter(|_| !replay) {
                         crate::serializer::capture_on_commit_row::<A>(
                             &serializers,
                             &view,
@@ -219,17 +228,19 @@ pub fn register_restricted_model_mutation<T, A, H>(
                     Ok(result)
                 })
                 .await?;
-            if result.is_some() {
+            if result.is_some() && !replay {
                 hooks.entity_watch(&ctx, &object_name, action).await;
             }
-            crate::serializer::deliver_on_commit::<A>(
-                &serializers,
-                &view,
-                &ctx,
-                &object_name,
-                action,
-            )
-            .await;
+            if !replay {
+                crate::serializer::deliver_on_commit::<A>(
+                    &serializers,
+                    &view,
+                    &ctx,
+                    &object_name,
+                    action,
+                )
+                .await;
+            }
             permit.committed();
 
             if returns_boolean {
