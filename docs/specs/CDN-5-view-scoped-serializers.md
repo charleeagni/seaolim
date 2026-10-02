@@ -2,18 +2,21 @@
 
 ## Status
 
-Design handoff. Not implemented.
+Implemented in commit `29f2417` ("Add CDN-5 view-scoped serializers").
 
-This proposal replaces CDN-4's one-serializer-per-entity rule. The current
-code and `CONTEXT.md` still describe the implemented CDN-4 behavior and must
-remain unchanged until this proposal lands.
+This specification replaces CDN-4's one-serializer-per-entity rule. The
+code, `CONTEXT.md`, API guide, and examples use view-scoped bindings. See
+[ADR 0004](../adr/0004-serializer-selection-is-view-scoped-and-breaking.md)
+for the accepted selection and compatibility decisions and the
+[API migration table](../api.md#cdn-4-to-cdn-5-registration-migration) for
+current registrar signatures.
 
 ## Decision
 
 Bind serializers to a view and model pair instead of registering one global
 serializer for each model.
 
-In this proposal:
+In this specification:
 
 - A **view** is one registered GraphQL mutation field. Generated, hooked,
   restricted, set, and action mutations are all views.
@@ -33,7 +36,7 @@ not merely Create, Update, or Delete, identifies the view.
 
 ## Why change CDN-4
 
-CDN-4 maps `ActiveModel TypeId -> Serializer` and replaces a previous
+CDN-4 mapped `ActiveModel TypeId -> Serializer` and replaced a previous
 registration for the same model. This is stricter than Django REST Framework.
 DRF chooses a serializer for a view or ViewSet action, and the same model may
 have separate read, create, update, and custom-action serializers.
@@ -71,39 +74,44 @@ Each view declares its arguments, implementation, and serializer bindings in
 one directory. Shared rules or a reusable serializer may live under
 `serializers/`, but reuse is explicit at each view registration.
 
-## API direction
+## Registration API
 
-The exact Rust API is open. It should make serializer ownership visible where
-the view is registered.
+Each registrar takes a `ViewSerializers` table, making serializer ownership
+visible where the view is registered.
 
-A one-model view should read roughly like this:
+A one-model view binds its serializer at registration:
 
 ```rust,ignore
 register_restricted_model_mutation(
     builder,
     RestrictedMutationField::new("updateWorkItem", OperationType::Update),
     UpdateWorkItem,
-)
-.serializer::<issue::ActiveModel, _>(WorkItemUpdateSerializer);
+    ViewSerializers::default()
+        .serializer::<issue::ActiveModel, _>(WorkItemUpdateSerializer),
+);
 ```
 
-An action that writes several models should be able to bind one serializer per
+An action that writes several models binds one serializer per
 model:
 
 ```rust,ignore
-register_action(builder, ActionField::new("launchAgent", OperationType::Create), LaunchAgent)
-    .serializer::<agent_run::ActiveModel, _>(AgentRunLaunchSerializer)
-    .serializer::<session::ActiveModel, _>(SessionLaunchSerializer);
+register_action(
+    builder,
+    ActionField::new("launchAgent", OperationType::Create),
+    LaunchAgent,
+    ViewSerializers::default()
+        .serializer::<agent_run::ActiveModel, _>(AgentRunLaunchSerializer)
+        .serializer::<session::ActiveModel, _>(SessionLaunchSerializer),
+);
 ```
 
-Returning a registration builder is one option. Passing a `ViewSerializers`
-value into each registrar is another. Choose the form that works consistently
-for generated, hooked, restricted, set, and action registrations.
+Generated, hooked, restricted, set, and action registrations all take explicit
+bindings. Pass `ViewSerializers::default()` for the plain write path.
 
 ## Runtime model
 
-The current `Serializers` registry is keyed only by `ActiveModel TypeId`. The
-new lookup needs both view identity and model identity:
+The former model-only registry has been removed. Lookup uses both view
+identity and model identity:
 
 ```text
 ViewId -> ActiveModel TypeId -> erased Serializer
@@ -126,26 +134,25 @@ That concern is separate from serializer selection and does not make
 
 ## Generated mutation views
 
-`register_generated_mutations` currently pushes Seaography's upstream
-resolvers. Those resolvers do not consult seaolim serializers, so passing a
-binding to the current generated path would silently ignore it.
+Seaography's upstream resolvers do not consult seaolim serializers.
+`register_generated_mutations` therefore chooses the resolver path according
+to the view's bindings.
 
 Generated views remain bindable. A generated field with no bindings keeps its
 upstream resolver unchanged. A generated field with bindings uses seaolim's
 SDL-identical hooked builder. Create-one, update, and delete reuse the existing
-hooked builders and their exact `Field` construction. Create-batch uses a new
+hooked builders and their exact `Field` construction. Create-batch uses
 `HookedCreateBatchMutationBuilder`; the upstream resolver already performs
 ordered per-row inserts in one transaction, so the hooked builder can add the
 serializer lifecycle without changing the GraphQL result shape or order.
 
-CODING-1258 estimates the create-batch builder and focused tests at one working
-day, so CODING-1260 should implement it. If the builder cannot ship, a bound
-`create_batch` must fail at registration with a fixed, tested message. It must
-never accept a binding and continue through the upstream resolver.
+The create-batch builder shipped with CDN-5. Bound create-batch fields run the
+serializer lifecycle rather than silently continuing through the upstream
+resolver.
 
 This swap preserves the generated bundle's SDL. The existing hooked builders
 derive names and argument types from the corresponding upstream builders, and
-the new batch builder must do the same. Required test 8 covers lookup behavior
+the batch builder does the same. Required test 8 covers lookup behavior
 through the bound generated path. The SDL parity test compares bound and
 binding-free generated registration.
 
@@ -166,9 +173,9 @@ The selected serializer must stay attached to the write through capture and
 post-commit delivery. A row captured under one view must never be delivered to
 another view's serializer.
 
-`SignalBuffer` currently keys buffered rows by entity name alone. That lets two
-views writing the same entity in one request drain each other's rows. Each
-buffered row therefore gains its originating `ViewId`, and `capture`,
+Before CDN-5, `SignalBuffer` keyed buffered rows by entity name alone. That let
+two views writing the same entity in one request drain each other's rows. Each
+buffered row now retains its originating `ViewId`, and `capture`,
 `refresh`, `discard`, and `drain` all take and match the `(view, entity)` pair.
 `docs/specs/cdn-5/CODING-1261-signal-buffer-rekey.md` contains the full design.
 
@@ -202,7 +209,7 @@ fallback period.
 
 ## Scope boundary
 
-This proposal changes write-lifecycle selection. It does not yet make Seaolim
+This specification changes write-lifecycle selection. It does not yet make Seaolim
 serializers equivalent to all DRF serializers.
 
 Seaography still owns generated GraphQL input and output types, column codecs,
@@ -227,9 +234,9 @@ unless separate work adds that capability.
    restricted one-row, restricted set, and action paths all follow the same
    lookup rule.
 
-## Likely implementation areas
+## Implementation areas
 
-- `src/serializer.rs`: replace or extend the model-only registry and lookup.
+- `src/serializer.rs`: view-scoped registry and lookup.
 - Hooked mutation builders: capture the registered view and its bindings in
   each resolver closure, then select the bound serializer.
 - Restricted mutation builders: capture the declared field identity and its
@@ -237,11 +244,11 @@ unless separate work adds that capability.
 - `src/action.rs` and `src/action_context.rs`: resolve every stage against the
   action's serializer bindings.
 - `src/signals.rs`: retain the originating view through post-commit delivery.
-- `src/generated_mutations.rs` and a new hooked create-batch builder: keep
+- `src/generated_mutations.rs` and `src/hooked_create_batch_mutation.rs`: keep
   binding-free fields upstream and swap bound fields to SDL-identical hooked
   resolvers.
-- `CONTEXT.md`, CDN-4, API docs, examples, and migration tables: update only
-  after the implementation and compatibility policy are settled.
+- `CONTEXT.md`, CDN-4, API docs, examples, and migration tables: document
+  view-scoped bindings and the breaking registration migration.
 
 ## Definition of done
 

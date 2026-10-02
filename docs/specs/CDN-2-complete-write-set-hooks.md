@@ -1,5 +1,14 @@
 # Complete write-set hooks for hooked mutations
 
+## Status
+
+Implemented. CDN-4 later made `WriteSetHook` and `ComposedWriteSetHooks`
+internal machinery. Applications now author cross-row rules through
+`Serializer::validate_list`, with serializers bound per view under CDN-5.
+The hook-registration API and signal timing described below record the
+original design. For current lifecycle order and post-commit behavior, see
+the [API guide](../api.md) and [CDN-4](CDN-4-serializers.md).
+
 ## Problem statement
 
 Seaography's row save hook sees one proposed row at a time. An application cannot use it to enforce a rule that depends on every row matched by a mutation, compare each proposed row with its previous value, or amend the matched rows as one unit. Rules such as one active sibling per parent, optimistic revision checks, and atomic reordering therefore force application teams to replace generated mutations with custom GraphQL code.

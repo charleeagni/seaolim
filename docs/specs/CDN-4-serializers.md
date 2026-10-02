@@ -6,9 +6,15 @@
 
 ## Status
 
-Proposed. Part of the DRF view + serializer restructuring (story
-CODING-1241). Custom command actions (CDN-3) build on this spec and are
-rewritten separately.
+Implemented as part of the DRF view + serializer restructuring (story
+CODING-1241). Custom command actions (CDN-3) use this serializer lifecycle.
+CDN-5 supersedes the original model-only selection and registration API.
+
+The model-only registry and API examples below are historical. Use the
+[API guide](../api.md#serializers) for current view-scoped registration and
+the [migration table](../api.md#cdn-4-to-cdn-5-registration-migration) when
+adapting CDN-4 code. The slot lifecycle and persistence guardrails remain
+the contract implemented by the library.
 
 ## Problem statement
 

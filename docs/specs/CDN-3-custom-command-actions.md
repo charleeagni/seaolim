@@ -2,13 +2,17 @@
 
 ## Status
 
-Proposed. Rewritten on the serializer structure (CDN-4); part of the DRF
-view + serializer restructuring (story CODING-1241) and delivered by
-story CODING-1252. The numbering is intentional and unchanged: CDN-3 is
-the actions spec, and it lands after CDN-4 because actions drive their
-writes through serializers.
+Implemented as part of the DRF view + serializer restructuring (story
+CODING-1241), delivered by story CODING-1252. Actions drive their writes
+through CDN-4's serializer lifecycle. CDN-5 now selects those serializers
+from the action view's bindings.
 
-## Decision requested
+The API sketches below preserve the original design. For current Rust
+signatures and registration examples, see the [API guide](../api.md)
+and the runnable [agent_runs example](../../examples/agent_runs/README.md).
+The pieces listed under "Deferred pieces recorded here" remain deferred.
+
+## Decision
 
 Add a Seaolim action registrar that lets an application register a custom
 GraphQL mutation and supply one async function to orchestrate it. The
@@ -169,10 +173,11 @@ production launch protocol; the example docs must carry this caveat.
 - A generic relation-query language. Version one needs identity lookup
   and the existing scoping hooks, not arbitrary query building.
 
-## Proposed public API
+## Original public API design
 
-The exact Rust spelling may change during implementation, but these
-semantics, names, and ownership boundaries are normative.
+These sketches record the intended semantics, names, and ownership
+boundaries. The implemented registrar takes an `Action` implementation and
+an explicit `ViewSerializers` table; use the API guide for current signatures.
 
 ```rust
 pub struct ActionField {
